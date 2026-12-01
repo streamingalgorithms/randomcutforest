@@ -51,6 +51,9 @@ public class PreprocessorMapper implements IStateMapper<Preprocessor, Preprocess
                 .timeDeviations(timeStampDeviations).deviations(deviations).dataQuality(dataQuality)
                 .transformDecay(state.getTimeDecay());
 
+        if (state.getStopNormalization() >= state.getStartNormalization()) {
+            preprocessorBuilder.stopNormalization(state.getStopNormalization());
+        }
         Preprocessor preprocessor = preprocessorBuilder.build();
         preprocessor.setInitialValues(state.getInitialValues());
         preprocessor.setInitialTimeStamps(state.getInitialTimeStamps());

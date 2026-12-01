@@ -26,4 +26,7 @@ public class Version {
     public static final String V4_0 = "4.0";
 
     public static final String V4_1 = "4.1";
+
+    // a node store that keeps the probability of every cut's dimension
+    public static final String V6_0 = "6.0";
 }

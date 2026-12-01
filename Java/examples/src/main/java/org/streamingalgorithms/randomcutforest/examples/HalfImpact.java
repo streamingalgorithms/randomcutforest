@@ -709,7 +709,7 @@ public class HalfImpact implements Example {
         }
 
         /** The one-standard-deviation ellipse of the box centres, around (cx, cy). */
-        private static double[][] ellipse(double cx, double cy, double[] m) {
+        static double[][] ellipse(double cx, double cy, double[] m) {
             double tr = m[2] + m[4];
             double det = m[2] * m[4] - m[3] * m[3];
             double disc = Math.sqrt(Math.max(0.0, 0.25 * tr * tr - det));

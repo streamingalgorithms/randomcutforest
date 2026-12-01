@@ -207,7 +207,6 @@ public final class VectorSupportSIMD {
     public static double addSlice(float[] values, int offset, int dimensions, float[] other, int otherOffset) {
         final int n = 2 * dimensions;
 
-        double sum = 0.0;
         int i = 0;
 
         final int blockBound = n - (n % BLOCK);
@@ -224,23 +223,19 @@ public final class VectorSupportSIMD {
             m1.intoArray(values, offset + i + LANES);
             m2.intoArray(values, offset + i + 2 * LANES);
             m3.intoArray(values, offset + i + 3 * LANES);
-            sum += (double) m0.add(m1).add(m2.add(m3)).reduceLanes(VectorOperators.ADD);
         }
 
         final int chunkBound = SP.loopBound(n);
         if (i < chunkBound) {
-            FloatVector acc = FloatVector.zero(SP);
             for (; i < chunkBound; i += LANES) {
                 FloatVector m = FloatVector.fromArray(SP, values, offset + i)
                         .max(FloatVector.fromArray(SP, other, otherOffset + i));
                 m.intoArray(values, offset + i);
-                acc = acc.add(m);
             }
-            sum += (double) acc.reduceLanes(VectorOperators.ADD);
         }
 
-        sum += VectorSupportLegacy.addSliceRange(values, offset, other, otherOffset, i, n);
-        return sum;
+        VectorSupportLegacy.addSliceRange(values, offset, other, otherOffset, i, n);
+        return VectorSupportLegacy.rangeSum(values, offset, dimensions);
     }
 
     /**
@@ -336,12 +331,7 @@ public final class VectorSupportSIMD {
         return s;
     }
 
-    /**
-     * The old form reduced TWICE per chunk (high half and low half), so this is the
-     * kernel the blocking helps most.
-     */
     public static double addPointInPlace(float[] values, int offset, int dim, float[] point, int pOff) {
-        double sum = 0.0;
         int i = 0;
 
         final int blockBound = dim - (dim % (2 * LANES));
@@ -359,25 +349,21 @@ public final class VectorSupportSIMD {
             l0.intoArray(values, offset + i + dim);
             l1.intoArray(values, offset + i + dim + LANES);
 
-            sum += (double) h0.add(h1).add(l0.add(l1)).reduceLanes(VectorOperators.ADD);
         }
 
         final int chunkBound = SP.loopBound(dim);
         if (i < chunkBound) {
-            FloatVector acc = FloatVector.zero(SP);
             for (; i < chunkBound; i += LANES) {
                 FloatVector p = FloatVector.fromArray(SP, point, pOff + i);
                 FloatVector hi = FloatVector.fromArray(SP, values, offset + i).max(p);
                 FloatVector lo = FloatVector.fromArray(SP, values, offset + i + dim).max(p.neg());
                 hi.intoArray(values, offset + i);
                 lo.intoArray(values, offset + i + dim);
-                acc = acc.add(hi).add(lo);
             }
-            sum += (double) acc.reduceLanes(VectorOperators.ADD);
         }
 
-        sum += VectorSupportLegacy.addPointRange(values, offset, dim, point, pOff, i, dim);
-        return sum;
+        VectorSupportLegacy.addPointRange(values, offset, dim, point, pOff, i, dim);
+        return VectorSupportLegacy.rangeSum(values, offset, dim);
     }
 
     /** shadow path: raw box-vs-box gap dst = max(0, nv - v); returns sum. */
@@ -766,6 +752,69 @@ public final class VectorSupportSIMD {
 
         sq += VectorSupportLegacy.l2SqRange(a, b, i, n);
         return Math.sqrt(sq);
+    }
+
+    /**
+     * L1distance between a[aOff ..) and b[bOff ..) over n coordinates, in the same
+     * order: with aOff = bOff = 0 and n = a.length it is L1distance(a, b) bit for
+     * bit.
+     */
+    public static double l1At(float[] a, int aOff, float[] b, int bOff, int n) {
+        double dist = 0.0;
+        int i = 0;
+        final int blockBound = n - (n % BLOCK);
+        for (; i < blockBound; i += BLOCK) {
+            FloatVector d0 = FloatVector.fromArray(SP, a, aOff + i).sub(FloatVector.fromArray(SP, b, bOff + i)).abs();
+            FloatVector d1 = FloatVector.fromArray(SP, a, aOff + i + LANES)
+                    .sub(FloatVector.fromArray(SP, b, bOff + i + LANES)).abs();
+            FloatVector d2 = FloatVector.fromArray(SP, a, aOff + i + 2 * LANES)
+                    .sub(FloatVector.fromArray(SP, b, bOff + i + 2 * LANES)).abs();
+            FloatVector d3 = FloatVector.fromArray(SP, a, aOff + i + 3 * LANES)
+                    .sub(FloatVector.fromArray(SP, b, bOff + i + 3 * LANES)).abs();
+            dist += (double) d0.add(d1).add(d2.add(d3)).reduceLanes(VectorOperators.ADD);
+        }
+        final int chunkBound = SP.loopBound(n);
+        if (i < chunkBound) {
+            FloatVector acc = FloatVector.zero(SP);
+            for (; i < chunkBound; i += LANES) {
+                acc = acc.add(FloatVector.fromArray(SP, a, aOff + i).sub(FloatVector.fromArray(SP, b, bOff + i)).abs());
+            }
+            dist += (double) acc.reduceLanes(VectorOperators.ADD);
+        }
+        dist += VectorSupportLegacy.l1RangeAt(a, aOff + i, b, bOff + i, n - i);
+        return dist;
+    }
+
+    /**
+     * The sum of squares of L2distance between a[aOff ..) and b[bOff ..) over n
+     * coordinates, in the same order, without the root.
+     */
+    public static double l2SqAt(float[] a, int aOff, float[] b, int bOff, int n) {
+        double sq = 0.0;
+        int i = 0;
+        final int blockBound = n - (n % BLOCK);
+        for (; i < blockBound; i += BLOCK) {
+            FloatVector d0 = FloatVector.fromArray(SP, a, aOff + i).sub(FloatVector.fromArray(SP, b, bOff + i));
+            FloatVector d1 = FloatVector.fromArray(SP, a, aOff + i + LANES)
+                    .sub(FloatVector.fromArray(SP, b, bOff + i + LANES));
+            FloatVector d2 = FloatVector.fromArray(SP, a, aOff + i + 2 * LANES)
+                    .sub(FloatVector.fromArray(SP, b, bOff + i + 2 * LANES));
+            FloatVector d3 = FloatVector.fromArray(SP, a, aOff + i + 3 * LANES)
+                    .sub(FloatVector.fromArray(SP, b, bOff + i + 3 * LANES));
+            FloatVector s0 = d0.mul(d0), s1 = d1.mul(d1), s2 = d2.mul(d2), s3 = d3.mul(d3);
+            sq += (double) s0.add(s1).add(s2.add(s3)).reduceLanes(VectorOperators.ADD);
+        }
+        final int chunkBound = SP.loopBound(n);
+        if (i < chunkBound) {
+            FloatVector acc = FloatVector.zero(SP);
+            for (; i < chunkBound; i += LANES) {
+                FloatVector d = FloatVector.fromArray(SP, a, aOff + i).sub(FloatVector.fromArray(SP, b, bOff + i));
+                acc = acc.add(d.mul(d));
+            }
+            sq += (double) acc.reduceLanes(VectorOperators.ADD);
+        }
+        sq += VectorSupportLegacy.l2SqRangeAt(a, aOff + i, b, bOff + i, n - i);
+        return sq;
     }
 
     /**

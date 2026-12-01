@@ -57,6 +57,16 @@ public class ConditionalTreeSample {
      */
     public double weight;
 
+    /**
+     * The partition energy of the sample in its tree: the range (the sum of the
+     * side lengths) of the smallest box on the tree's walk that holds both the
+     * completed query (its missing values taken from the leaf) and the leaf, or of
+     * the root box grown to hold the query when none does. It is at least the
+     * distance, and 0 when the two coincide; NaN when not computed. Duplicates keep
+     * the least.
+     */
+    public double energy = Double.NaN;
+
     public ConditionalTreeSample(int pointStoreIndex, IBoundingBoxView box, double distance, float[] leafPoint) {
         this.pointStoreIndex = pointStoreIndex;
         this.parentOfLeafBox = box;
@@ -77,7 +87,12 @@ public class ConditionalTreeSample {
         newList.add(list.get(0));
         for (int j = 1; j < list.size(); j++) {
             if (list.get(j).pointStoreIndex == newList.get(newList.size() - 1).pointStoreIndex) {
-                newList.get(newList.size() - 1).weight += list.get(j).weight;
+                ConditionalTreeSample kept = newList.get(newList.size() - 1);
+                kept.weight += list.get(j).weight;
+                double other = list.get(j).energy;
+                if (Double.isNaN(kept.energy) || other < kept.energy) {
+                    kept.energy = other;
+                }
             } else {
                 newList.add(list.get(j));
             }

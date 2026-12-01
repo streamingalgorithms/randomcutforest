@@ -59,12 +59,14 @@ import java.util.Locale;
 import java.util.Optional;
 import java.util.Random;
 import java.util.function.Function;
+import java.util.function.Supplier;
 
 import org.streamingalgorithms.randomcutforest.RandomCutForest;
 import org.streamingalgorithms.randomcutforest.config.ForestMode;
 import org.streamingalgorithms.randomcutforest.config.ImputationMethod;
 import org.streamingalgorithms.randomcutforest.config.Precision;
 import org.streamingalgorithms.randomcutforest.config.TransformMethod;
+import org.streamingalgorithms.randomcutforest.imputation.ImputeConfig;
 import org.streamingalgorithms.randomcutforest.parkservices.config.ScoringStrategy;
 import org.streamingalgorithms.randomcutforest.parkservices.returntypes.RCFComputeDescriptor;
 import org.streamingalgorithms.randomcutforest.parkservices.threshold.BasicThresholder;
@@ -73,6 +75,7 @@ import org.streamingalgorithms.randomcutforest.preprocessor.Preprocessor;
 import org.streamingalgorithms.randomcutforest.returntypes.DiVector;
 import org.streamingalgorithms.randomcutforest.returntypes.RangeVector;
 import org.streamingalgorithms.randomcutforest.returntypes.TimedRangeVector;
+import org.streamingalgorithms.randomcutforest.tree.RandomCutTree;
 
 import lombok.Getter;
 import lombok.Setter;
@@ -122,11 +125,7 @@ public class ThresholdedRandomCutForest {
             inputLength = builder.dimensions / builder.shingleSize;
             preprocessorBuilder.inputLength(inputLength);
 
-            preprocessorBuilder.imputationMethod(builder.imputationMethod);
             preprocessorBuilder.normalizeTime(true);
-            if (builder.fillValues != null) {
-                preprocessorBuilder.fillValues(builder.fillValues);
-            }
             // forcing external for the forest to control admittance
             builder.internalShinglingEnabled = Optional.of(true);
             preprocessorBuilder.useImputedFraction(builder.useImputedFraction.orElse(0.5));
@@ -135,6 +134,13 @@ public class ThresholdedRandomCutForest {
             boolean smallInput = builder.internalShinglingEnabled.orElse(DEFAULT_INTERNAL_SHINGLING_ENABLED);
             inputLength = (smallInput) ? builder.dimensions / builder.shingleSize : builder.dimensions;
             preprocessorBuilder.inputLength(inputLength);
+        }
+
+        if (forestMode == ForestMode.STREAMING_IMPUTE || builder.imputationMethodSpecified) {
+            preprocessorBuilder.imputationMethod(builder.imputationMethod);
+        }
+        if (builder.fillValues != null) {
+            preprocessorBuilder.fillValues(builder.fillValues);
         }
 
         forest = builder.buildForest();
@@ -232,7 +238,7 @@ public class ThresholdedRandomCutForest {
     protected <P extends AnomalyDescriptor> void augment(P description) {
         description.setScoringStrategy(scoringStrategy);
         initialSetup(description, lastAnomalyDescriptor, forest);
-        predictorCorrector.detect(description, lastAnomalyDescriptor, forest);
+        predictorCorrector.detect(description, lastAnomalyDescriptor, forest, imputeConfig());
         postProcess(description);
         if (saveDescriptor(description)) {
             lastAnomalyDescriptor = description.copyOf();
@@ -285,6 +291,7 @@ public class ThresholdedRandomCutForest {
     public AnomalyDescriptor process(double[] inputPoint, long timestamp, int[] missingValues,
             AnomalyDescriptor buffer) {
 
+        missingValues = validateInput(inputPoint, missingValues);
         AnomalyDescriptor description = buffer;
         if (description == null) {
             description = new AnomalyDescriptor(inputPoint, timestamp);
@@ -294,12 +301,6 @@ public class ThresholdedRandomCutForest {
         description.setScoringStrategy(scoringStrategy);
 
         if (missingValues != null) {
-            checkArgument(missingValues.length <= inputPoint.length, " incorrect data");
-            for (int i = 0; i < missingValues.length; i++) {
-                checkArgument(missingValues[i] >= 0, " missing values cannot be at negative position");
-                checkArgument(missingValues[i] < inputPoint.length,
-                        "missing values cannot be at position larger than input length");
-            }
             description.setMissingValues(missingValues);
         }
         augment(description); // keeps a copy of an anomaly
@@ -393,22 +394,18 @@ public class ThresholdedRandomCutForest {
 
         if (data != null && data.length > 0) {
 
-            int length = preprocessor.getInputLength();
             // a descriptor the filter dropped is reused for the next point
             AnomalyDescriptor spare = null;
             for (int i = 0; i < data.length; i++) {
                 double[] point = data[i];
                 long timestamp = timestamps[i];
-                checkArgument(point != null, " data should not be null ");
-                checkArgument(point.length == length, " nonuniform lengths ");
+                int[] missingValues = validateInput(point, null);
                 AnomalyDescriptor description = spare;
                 if (description == null) {
                     description = new AnomalyDescriptor(point, timestamp);
                 } else {
                     description.reset(point, timestamp);
                 }
-                // check missing values in point.
-                int[] missingValues = generateMissingIndicesArray(point);
                 if (missingValues != null) {
                     description.setMissingValues(missingValues);
                 }
@@ -429,18 +426,40 @@ public class ThresholdedRandomCutForest {
         return processSequentially(data, x -> x.getAnomalyGrade() > 0);
     }
 
-    private int[] generateMissingIndicesArray(double[] point) {
-        List<Integer> intArray = new ArrayList<>();
-        for (int i = 0; i < point.length; i++) {
-            if (Double.isNaN(point[i])) {
-                intArray.add(i);
+    protected int[] validateInput(double[] point, int[] missing) {
+        checkArgument(point != null && point.length == preprocessor.getInputLength(), "incorrect input length");
+        boolean[] absent = (missing == null || missing.length == 0) ? null : new boolean[point.length];
+        if (absent != null) {
+            checkArgument(missing.length <= point.length, "too many missing indices");
+            for (int index : missing) {
+                checkArgument(index >= 0 && index < point.length, "incorrect missing index");
+                absent[index] = true;
             }
         }
-        // Return null if the array is empty
-        if (intArray.size() == 0) {
+        int count = 0;
+        for (int i = 0; i < point.length; i++) {
+            checkArgument(!Double.isInfinite(point[i]), "infinite input");
+            if (Double.isNaN(point[i])) {
+                if (absent == null) {
+                    absent = new boolean[point.length];
+                }
+                absent[i] = true;
+            }
+            if (absent != null && absent[i]) {
+                count++;
+            }
+        }
+        if (count == 0) {
             return null;
         }
-        return intArray.stream().mapToInt(Integer::intValue).toArray();
+        int[] indexes = new int[count];
+        int next = 0;
+        for (int i = 0; i < absent.length; i++) {
+            if (absent[i]) {
+                indexes[next++] = i;
+            }
+        }
+        return indexes;
     }
 
     /**
@@ -503,7 +522,11 @@ public class ThresholdedRandomCutForest {
                             preprocessor.getScale(), transformMethod, lastAnomalyDescriptor);
                 }
             }
-            RangeVector answer = forest.extrapolateWithRanges(newPoint, horizon, blockSize, false, 0, centrality);
+            // the default through the call without one, as callers have always made it
+            ImputeConfig config = imputeConfig();
+            RangeVector answer = config.isMedian()
+                    ? forest.extrapolateWithRanges(newPoint, horizon, blockSize, false, 0, centrality)
+                    : forest.extrapolateWithRanges(newPoint, horizon, blockSize, false, 0, centrality, config);
             return preprocessor.invertForecastRange(answer, lastAnomalyDescriptor.getInputTimestamp(),
                     lastAnomalyDescriptor.getDeltaShift(), lastAnomalyDescriptor.isExpectedRCFPointPresent(),
                     lastAnomalyDescriptor.getExpectedTimeStamp());
@@ -514,6 +537,15 @@ public class ThresholdedRandomCutForest {
 
     public TimedRangeVector extrapolate(int horizon) {
         return extrapolate(horizon, true, 1.0);
+    }
+
+    /**
+     * How this model's forest fills a missing block, in its forecasts and in the
+     * expected points of its corrections: DEFAULT (the median) here; a subclass
+     * that keeps another returns it.
+     */
+    protected ImputeConfig imputeConfig() {
+        return ImputeConfig.DEFAULT;
     }
 
     public RandomCutForest getForest() {
@@ -717,6 +749,8 @@ public class ThresholdedRandomCutForest {
         protected boolean centerOfMassEnabled = DEFAULT_CENTER_OF_MASS_ENABLED;
         protected boolean parallelExecutionEnabled = DEFAULT_PARALLEL_EXECUTION_ENABLED;
         protected Optional<Integer> threadPoolSize = Optional.empty();
+        // the builder of the forest's trees; empty for RandomCutTree
+        protected Optional<Supplier<? extends RandomCutTree.Builder<?>>> treeBuilder = Optional.empty();
         protected double boundingBoxCacheFraction = DEFAULT_BOUNDING_BOX_CACHE_FRACTION;
         protected int shingleSize = DEFAULT_SHINGLE_SIZE;
         protected Optional<Boolean> internalShinglingEnabled = Optional.empty();
@@ -724,6 +758,7 @@ public class ThresholdedRandomCutForest {
         protected double anomalyRate = 0.01;
         protected TransformMethod transformMethod = TransformMethod.NONE;
         protected ImputationMethod imputationMethod = RCF;
+        protected boolean imputationMethodSpecified;
         protected ForestMode forestMode = ForestMode.STANDARD;
         protected ScoringStrategy scoringStrategy = ScoringStrategy.EXPECTED_INVERSE_DEPTH;
         protected boolean normalizeTime = false;
@@ -810,6 +845,7 @@ public class ThresholdedRandomCutForest {
             timeDecay.ifPresent(builder::timeDecay);
             randomSeed.ifPresent(builder::randomSeed);
             threadPoolSize.ifPresent(builder::threadPoolSize);
+            treeBuilder.ifPresent(builder::treeBuilder);
             return builder.build();
         }
 
@@ -888,6 +924,14 @@ public class ThresholdedRandomCutForest {
             return (T) this;
         }
 
+        /**
+         * The builder of the forest's trees; see RandomCutForest.Builder#treeBuilder.
+         */
+        public T treeBuilder(Supplier<? extends RandomCutTree.Builder<?>> treeBuilder) {
+            this.treeBuilder = Optional.of(treeBuilder);
+            return (T) this;
+        }
+
         public T storeSequenceIndexesEnabled(boolean storeSequenceIndexesEnabled) {
             this.storeSequenceIndexesEnabled = storeSequenceIndexesEnabled;
             return (T) this;
@@ -931,6 +975,7 @@ public class ThresholdedRandomCutForest {
 
         public T imputationMethod(ImputationMethod imputationMethod) {
             this.imputationMethod = imputationMethod;
+            this.imputationMethodSpecified = true;
             return (T) this;
         }
 

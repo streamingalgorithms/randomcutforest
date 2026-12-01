@@ -99,6 +99,21 @@ public class NodeView implements INodeView {
         return getSiblingBoundingBox(leafPoint);
     }
 
+    @Override
+    public double getRangeSum() {
+        if (currentBox != null) {
+            return currentBox.getRangeSum();
+        }
+        return tree.getRangeSum(currentNodeOffset, reusableBox);
+    }
+
+    @Override
+    public boolean isRangeSumCached() {
+        // at or above the switch the walk grows no box: every box is read from the
+        // cache or rebuilt from the tree on demand
+        return tree.boundingBoxCacheFraction >= SWITCH_FRACTION;
+    }
+
     public IBoundingBoxView getSiblingBoundingBox(float[] point) {
         if (toLeft(point)) {
             tree.fillArrayBox(tree.nodeStore.getRightIndex(currentNodeOffset), reusableBox);

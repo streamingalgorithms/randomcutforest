@@ -63,6 +63,15 @@ import org.streamingalgorithms.randomcutforest.tree.*;
  * ancestors depend on the known coordinates only, which the branches share.
  *
  * <p>
+ * <b>The partition energy.</b> At the leaf the walk settles on, the energy is
+ * the L1 distance of the completed query to the leaf (the range of the leaf's
+ * box grown to hold the query); going up, it is the range of each ancestor's
+ * box grown to hold the query, until a box holds it, whose range it keeps; if
+ * no box on the walk holds it, the range of the root box enlarged to hold it.
+ * Above a fork the missing coordinates add nothing to these ranges, for the
+ * reason above; the winning branch's energy is the one carried up.
+ *
+ * <p>
  * <b>A root can serve many queries.</b> {@link #rearm} puts a root in the state
  * a new root built from the same arguments would have, in its own buffers, so a
  * caller that keeps one root (RandomCutForest on its sequential path) allocates
@@ -85,6 +94,10 @@ public class ImputeVisitor implements IRFMultiVisitor<ConditionalTreeSample> {
     protected double randomRank;
     protected boolean converged;
     protected int pointIndex;
+    // the partition energy of this branch, and whether a box on the way up holds
+    // the completed query
+    protected double energy;
+    protected boolean energyFound;
     protected int[] dimensionsUsed;
     protected ArrayBox box; // first-internal-node sentinel ONLY; never retained
     /** The missing coordinates, as indices: the first missingCount entries. */
@@ -182,6 +195,8 @@ public class ImputeVisitor implements IRFMultiVisitor<ConditionalTreeSample> {
         randomRank = 0.0;
         converged = false;
         pointIndex = 0;
+        energy = Double.NaN;
+        energyFound = false;
         box = null;
         return this;
     }
@@ -199,12 +214,18 @@ public class ImputeVisitor implements IRFMultiVisitor<ConditionalTreeSample> {
         distance = DEFAULT_INIT_VALUE;
         converged = false;
         pointIndex = 0;
+        energy = Double.NaN;
+        energyFound = false;
         randomSeed = tree.getRandomSeed(); // match legacy: factory seeded per tree
     }
 
     public void accept(final INodeView node, final int depthOfNode) {
         // note querypoint now has values filled -- either expand or we do not use simd
         double p = ((ArrayBox) node.getBoundingBox()).probabilityOfCut(expandedPoint, null, null);
+        if (!energyFound) {
+            energy = grownRange(node.getBoundingBox(), queryPoint);
+            energyFound = (p == 0);
+        }
         converged = (p == 0);
         if (p <= 0)
             return;
@@ -230,6 +251,10 @@ public class ImputeVisitor implements IRFMultiVisitor<ConditionalTreeSample> {
         }
 
         this.distance = distance;
+        // the leaf's box is its point: grown to hold the query, its range is the
+        // distance
+        energy = distance;
+        energyFound = (distance <= 0);
         if (distance <= 0) {
             converged = true;
             if (depthOfNode == 0) {
@@ -247,7 +272,26 @@ public class ImputeVisitor implements IRFMultiVisitor<ConditionalTreeSample> {
      *         needed
      */
     public ConditionalTreeSample getResult() {
-        return new ConditionalTreeSample(pointIndex, null, distance, null); // leafPoint filled at lift
+        ConditionalTreeSample sample = new ConditionalTreeSample(pointIndex, null, distance, null); // leafPoint filled
+                                                                                                    // at lift
+        sample.energy = energy;
+        return sample;
+    }
+
+    /**
+     * The partition energy of the walk so far; read after the tree, like the leaf.
+     */
+    public double getEnergy() {
+        return energy;
+    }
+
+    // the range of the box grown to hold the point
+    static double grownRange(IBoundingBoxView box, float[] point) {
+        double range = 0;
+        for (int i = 0; i < point.length; i++) {
+            range += Math.max((double) box.getMaxValue(i), point[i]) - Math.min((double) box.getMinValue(i), point[i]);
+        }
+        return range;
     }
 
     @Override
@@ -320,6 +364,8 @@ public class ImputeVisitor implements IRFMultiVisitor<ConditionalTreeSample> {
         randomRank = 0.0;
         converged = false;
         pointIndex = 0;
+        energy = Double.NaN;
+        energyFound = false;
         box = null;
     }
 
@@ -347,9 +393,14 @@ public class ImputeVisitor implements IRFMultiVisitor<ConditionalTreeSample> {
         System.arraycopy(visitor.queryPoint, 0, queryPoint, 0, queryPoint.length);
         pointIndex = visitor.pointIndex;
         anomalyRank = visitor.anomalyRank;
+        // the winning branch's random rank too: a higher fork compares the rank of
+        // one branch, not one assembled from two
+        randomRank = visitor.randomRank;
         box = visitor.box; // sentinel state follows the winning branch (unchanged)
         converged = visitor.converged;
         distance = visitor.distance;
+        energy = visitor.energy;
+        energyFound = visitor.energyFound;
     }
 
     protected double scoreSeen(int depth, int mass) {

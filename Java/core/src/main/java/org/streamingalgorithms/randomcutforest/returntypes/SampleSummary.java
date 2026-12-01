@@ -193,9 +193,24 @@ public class SampleSummary {
      * conditional summary does before it summarizes, picks the same values. keys
      * holds at least n entries of scratch, ones at least n entries of 1f. Writes
      * out[0], out[1], out[2]: lower, median, upper.
+     *
+     * @deprecated the weights are one; use
+     *             {@link #pickUnitWeights(float[], int, double, long[], float[])}
      */
+    @Deprecated
     public static void pickUnitWeights(float[] values, int n, double percentile, long[] keys, float[] ones,
             float[] out) {
+        pickUnitWeights(values, n, percentile, keys, out);
+    }
+
+    /**
+     * The lower, median and upper picks of n samples of weight one, exactly as the
+     * constructors pick them at this percentile: the same keys, the same sort and
+     * the same prefix rule, whose running sum of ones reaches a target at a known
+     * position, so each pick is read there. keys holds at least n entries of
+     * scratch. Writes out[0], out[1], out[2]: lower, median, upper.
+     */
+    public static void pickUnitWeights(float[] values, int n, double percentile, long[] keys, float[] out) {
         checkArgument(n > 0, "point list cannot be empty");
         for (int k = 0; k < n; k++) {
             float v = values[k];
@@ -206,9 +221,21 @@ public class SampleSummary {
         }
         Arrays.sort(keys, 0, n);
         double totalWeight = n;
-        out[0] = weightedPick(keys, ones, n, totalWeight * (1.0 - percentile));
-        out[1] = weightedPick(keys, ones, n, totalWeight / 2.0);
-        out[2] = weightedPick(keys, ones, n, totalWeight * percentile);
+        out[0] = decodeValue(keys[unitPick(n, totalWeight * (1.0 - percentile))]);
+        out[1] = decodeValue(keys[unitPick(n, totalWeight / 2.0)]);
+        out[2] = decodeValue(keys[unitPick(n, totalWeight * percentile)]);
+    }
+
+    // the position weightedPick stops at over n weights of one: the first t with
+    // t + 1 >= target, and the last when none is (a target beyond n, or NaN)
+    private static int unitPick(int n, double target) {
+        if (!(target <= n)) {
+            return n - 1;
+        }
+        if (target <= 1) {
+            return 0;
+        }
+        return (int) Math.ceil(target) - 1;
     }
 
     protected static float weightedPick(long[] sorted, float[] w, int n, double target) {

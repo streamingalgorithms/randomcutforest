@@ -30,11 +30,15 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.Collectors;
 
+import org.streamingalgorithms.randomcutforest.IVisitorFactory;
 import org.streamingalgorithms.randomcutforest.RandomCutForest;
-import org.streamingalgorithms.randomcutforest.examples.datasets.Yinyang;
+import org.streamingalgorithms.randomcutforest.examples.datasets.PlanarData;
 import org.streamingalgorithms.randomcutforest.examples.plot.*;
+import org.streamingalgorithms.randomcutforest.interpolation.AnisotropicLocalVisitor;
 import org.streamingalgorithms.randomcutforest.returntypes.AnisotropicLocalGeometry;
+import org.streamingalgorithms.randomcutforest.returntypes.LocalGeometryConfig;
 import org.streamingalgorithms.randomcutforest.returntypes.Neighbor;
 
 /**
@@ -49,11 +53,25 @@ import org.streamingalgorithms.randomcutforest.returntypes.Neighbor;
  * the correct reading rather than a missing layer.
  *
  * <p>
+ * Each box is the average over the trees of that tree's box, and the trees'
+ * boxes do not share a centre: around the centre of each kind of box drawn, its
+ * one-standard-deviation ellipse over the trees (as HalfImpact draws for one
+ * box), so the nested boxes show as plates on plates, each swinging on the one
+ * inside it as the data turns.
+ *
+ * <p>
+ * The data are the yin-yang unless -Dnearneighbor.data names another (fan,
+ * fan:B, clusters:K or csv:path, scaled into the unit disk; see
+ * {@link PlanarData#of}); -Dnearneighbor.size points (1000), drawn with
+ * -Dnearneighbor.dataSeed (0 draws the yin-yang afresh each run, as before).
+ * Every frame turns the whole dataset a little and feeds it to the forest.
+ *
+ * <p>
  * Keys: <b>space</b> pauses and <b>right arrow</b> steps, <b>d</b> shows or
- * hides the data, <b>t</b> the isolines drawn through the cut, and <b>c</b>
- * cycles the boxes: all four nested, then GAP, CUT, PASSAGE and READING alone,
- * then none. The readout along the bottom stays on the cut box whatever is
- * drawn.
+ * hides the data, <b>t</b> the isolines drawn through the cut, <b>e</b> the
+ * ellipses of the box centres, and <b>c</b> cycles the boxes: all four nested,
+ * then GAP, CUT, PASSAGE and READING alone, then none. The readout along the
+ * bottom stays on the cut box whatever is drawn.
  */
 public class NearNeighborExample implements Example {
 
@@ -150,7 +168,13 @@ public class NearNeighborExample implements Example {
 
         BufferedWriter file = printFile ? new BufferedWriter(new FileWriter("dynamic_near_neighbor_example")) : null;
 
-        float[][] data = Yinyang.generate(1000);
+        PlanarData dataset = PlanarData.of(System.getProperty("nearneighbor.data", "yinyang"),
+                Integer.getInteger("nearneighbor.size", 1000), Integer.getInteger("nearneighbor.dataSeed", 0), 1.0);
+        float[][] data = dataset.points;
+        System.out.printf("data %s: %d points%n", dataset.name, data.length);
+        // every tree's boxes at the query, for the ellipses of their centres
+        IVisitorFactory<AnisotropicLocalGeometry> perTreeBox = AnisotropicLocalVisitor
+                .factory(LocalGeometryConfig.DEFAULT);
         float[] queryPoint = new float[] { 0.5f, 0.6f };
 
         Plot2D plot = livePlot ? Plot2D.open("Dynamic Near Neighbor + Cut / Passage / Reading Boxes", range, 820)
@@ -161,15 +185,18 @@ public class NearNeighborExample implements Example {
         plot.bindKey(KeyEvent.VK_T, "nn.isolines", () -> topo.set(!topo.get()));
         AtomicBoolean showData = new AtomicBoolean(true);
         plot.bindKey(KeyEvent.VK_D, "nn.data", () -> showData.set(!showData.get()));
+        AtomicBoolean showSwing = new AtomicBoolean(true);
+        plot.bindKey(KeyEvent.VK_E, "nn.swing", () -> showSwing.set(!showSwing.get()));
         // BOXES in order, then none (-1); the boxes and the legend read it when drawing
         AtomicInteger boxes = new AtomicInteger(0);
         plot.bindKey(KeyEvent.VK_C, "nn.boxes",
                 () -> boxes.set(boxes.get() == BOXES.length - 1 ? -1 : boxes.get() + 1));
         System.out.println("keys: space pauses, right arrow steps, d toggles the data, t the isolines, "
-                + "c cycles the boxes (ALL/GAP/CUT/PASSAGE/READING/none)");
+                + "e the ellipses of the box centres, c cycles the boxes (ALL/GAP/CUT/PASSAGE/READING/none)");
         KeysLayer keys = new KeysLayer(KeysLayer.Corner.TOP_LEFT).add("space", "pause", null)
                 .add("\u2192", "step", null).add("d", "data", KeysLayer.onOff(showData::get))
                 .add("t", "isolines through the cut", KeysLayer.onOff(topo::get))
+                .add("e", "box centre ellipses", KeysLayer.onOff(showSwing::get))
                 .add("c", "boxes", () -> boxes.get() < 0 ? "off" : BOXES[boxes.get()]);
 
         Instant start = Instant.now();
@@ -269,6 +296,10 @@ public class NearNeighborExample implements Example {
                     flat++; // no single scale here; drawing a box would assert one
                 }
             }
+            // the trees' own boxes at the query: their centres scatter about the
+            // averaged box's, kind by kind
+            HalfImpact.Swing swing = (box == null) ? null
+                    : HalfImpact.Swing.of(newForest.traverseForest(movingQuery, perTreeBox, Collectors.toList()));
 
             // Direct data-against-inference check. The box is what the forest concluded;
             // these are the points actually in it. Cheap -- the rotated frame is already
@@ -344,6 +375,15 @@ public class NearNeighborExample implements Example {
             // the cloud is the forest's implicit kernel at this query. These are not
             // exact nearest neighbours: each tree returns where its random cuts sent the
             // query, which is the point of drawing them.
+            if (swing != null) {
+                // innermost on top, as the fills are drawn outermost first
+                Color[] plate = { GAP_BOX, CUT_BOX, PASSAGE_BOX, STOP_BOX };
+                for (int kind = 3; kind >= 0; kind--) {
+                    int shown = kind + 1;
+                    body.add(Layers.when(() -> showSwing.get() && shows(boxes.get(), shown),
+                            centreEllipse(movingQuery[0], movingQuery[1], swing.moments(kind), plate[kind])));
+                }
+            }
             body.add(Layers.weightedDots(nnXy, nnWeight, NN_CLOUD, NN_MIN_R, NN_SCALE_R));
             body.add(Layers.arrows(new double[][] { { movingQuery[0], movingQuery[1] } },
                     new double[][] { { neighbor[0] - movingQuery[0], neighbor[1] - movingQuery[1] } }, Layers.color(1),
@@ -379,7 +419,7 @@ public class NearNeighborExample implements Example {
                             inBox, areaBox, densBox, kNN, Math.PI * kRadius * kRadius, kDensity, anisotropy);
             body.add(Layers.label(-range * 0.92, -range * 0.90, readout,
                     (box == null || nnInBox) ? new Color(60, 60, 60) : new Color(176, 32, 160)));
-            body.add((g, vp) -> legend(boxes.get()).draw(g, vp));
+            body.add((g, vp) -> legend(boxes.get(), showSwing.get()).draw(g, vp));
 
             List<Layer> scene = new ArrayList<>(field);
             scene.addAll(body);
@@ -470,7 +510,7 @@ public class NearNeighborExample implements Example {
      * The key; the box rows follow the c key, so no row names a box that is not
      * drawn.
      */
-    private static Layer legend(int selected) {
+    private static Layer legend(int selected, boolean swing) {
         List<String> labels = new ArrayList<>(List.of("data", "near neighbors, area = tree votes", "closest (forest)"));
         List<Color> colors = new ArrayList<>(List.of(new Color(120, 120, 120), NN_CLOUD, Layers.color(0)));
         String[] names = { null, "gap box (void, empty when inside)", "cut box", "passage box",
@@ -482,6 +522,12 @@ public class NearNeighborExample implements Example {
                 colors.add(boxColors[b]);
             }
         }
+        int ellipseRow = -1;
+        if (swing && selected >= 0) {
+            ellipseRow = labels.size();
+            labels.add("ellipse of the trees' box centres, 1 sd");
+            colors.add(Color.DARK_GRAY);
+        }
         labels.add("exact k-NN ball, k = sqrt(n)");
         colors.add(KNN_BALL);
         labels.add("isolines through the cut");
@@ -489,9 +535,28 @@ public class NearNeighborExample implements Example {
         Layers.Swatch[] swatches = new Layers.Swatch[labels.size()];
         for (int i = 0; i < swatches.length; i++) {
             swatches[i] = (i < 3) ? Layers.Swatch.DOTS
-                    : (i == swatches.length - 1) ? Layers.Swatch.LINE : Layers.Swatch.BOX;
+                    : (i == swatches.length - 1 || i == ellipseRow) ? Layers.Swatch.LINE : Layers.Swatch.BOX;
         }
         return Layers.legend(labels.toArray(new String[0]), colors.toArray(new Color[0]), swatches);
+    }
+
+    /**
+     * The centre of a kind of box averaged over the trees, and the
+     * one-standard-deviation ellipse of the trees' centres around it, from
+     * {@link HalfImpact.Swing#moments}; m holds the mean offset from the query and
+     * the covariance.
+     */
+    private static Layer centreEllipse(double qx, double qy, double[] m, Color color) {
+        double cx = qx + m[0], cy = qy + m[1];
+        Layer ring = (HalfImpact.Swing.spread(m) > 0)
+                ? Layers.polyline(HalfImpact.Swing.ellipse(cx, cy, m), color, true, 0, 1.6f)
+                : (g, vp) -> {
+                };
+        Layer centre = Layers.weightedDots(new double[][] { { cx, cy } }, new double[1], color, 2.5, 0);
+        return (g, vp) -> {
+            ring.draw(g, vp);
+            centre.draw(g, vp);
+        };
     }
 
     /**

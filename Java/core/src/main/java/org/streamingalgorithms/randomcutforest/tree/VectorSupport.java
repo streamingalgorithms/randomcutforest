@@ -400,6 +400,30 @@ public final class VectorSupport {
         return simd(a.length) ? VectorSupportSIMD.L2distance(a, b) : VectorSupportLegacy.L2distance(a, b);
     }
 
+    /**
+     * L1distance between a[aOff ..) and b[bOff ..) over n coordinates, for a point
+     * read in place (in a store's array, say): with aOff = bOff = 0 and n =
+     * a.length it is the arithmetic of L1distance(a, b), bit for bit on the scalar
+     * path; on the vector path the order of a float lane sum is left to the
+     * platform, and where its compiled order differs from the interpreted one the
+     * two can differ in the last bits of float precision.
+     */
+    public static double L1distance(float[] a, int aOff, float[] b, int bOff, int n) {
+        return simd(n) ? VectorSupportSIMD.l1At(a, aOff, b, bOff, n)
+                : VectorSupportLegacy.l1RangeAt(a, aOff, b, bOff, n);
+    }
+
+    /**
+     * The square of L2distance, before the root, between a[aOff ..) and b[bOff ..)
+     * over n coordinates: with aOff = bOff = 0 and n = a.length its square root is
+     * the arithmetic of L2distance(a, b), with the same caveat on the vector path
+     * as {@link #L1distance(float[], int, float[], int, int)}.
+     */
+    public static double L2squared(float[] a, int aOff, float[] b, int bOff, int n) {
+        return simd(n) ? VectorSupportSIMD.l2SqAt(a, aOff, b, bOff, n)
+                : VectorSupportLegacy.l2SqRangeAt(a, aOff, b, bOff, n);
+    }
+
     public static double LInfinitydistance(float[] a, float[] b) {
         return simd(a.length) ? VectorSupportSIMD.LInfinitydistance(a, b) : VectorSupportLegacy.LInfinitydistance(a, b);
     }

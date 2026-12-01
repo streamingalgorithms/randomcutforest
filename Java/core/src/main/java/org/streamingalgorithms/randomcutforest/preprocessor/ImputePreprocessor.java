@@ -452,11 +452,19 @@ public class ImputePreprocessor extends InitialSegmentPreprocessor {
             for (int i = 0; i < missingValues.length; i++) {
                 missingIndices[i] = startPosition + missingValues[i];
             }
-            float[] scaledInput = transformer.transformValues(internalTimeStamp, partialInput,
-                    getShingledInput(shingleSize - 1), null, clipFactor);
+            float[] scaledInput = transformer.transformValues(internalTimeStamp,
+                    fillMissing(partialInput, missingValues), getShingledInput(shingleSize - 1), null, clipFactor);
             copyAtEnd(temp, scaledInput);
         }
         float[] newPoint = forest.imputeMissingValues(temp, missingIndices);
-        return toDoubleArray(getExpectedBlock(newPoint, 0));
+        double[] completed = toDoubleArray(getExpectedBlock(newPoint, 0));
+        if (partialInput == null) {
+            return completed;
+        }
+        double[] result = Arrays.copyOf(partialInput, inputLength);
+        for (int coordinate : missingValues) {
+            result[coordinate] = completed[coordinate];
+        }
+        return result;
     }
 }

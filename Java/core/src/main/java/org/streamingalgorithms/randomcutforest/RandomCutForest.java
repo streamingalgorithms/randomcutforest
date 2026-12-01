@@ -51,6 +51,7 @@ import java.util.Random;
 import java.util.function.BiFunction;
 import java.util.function.BinaryOperator;
 import java.util.function.Function;
+import java.util.function.Supplier;
 import java.util.function.ToDoubleBiFunction;
 import java.util.stream.Collector;
 
@@ -68,6 +69,9 @@ import org.streamingalgorithms.randomcutforest.executor.SamplerPlusTree;
 import org.streamingalgorithms.randomcutforest.executor.SequentialForestTraversalExecutor;
 import org.streamingalgorithms.randomcutforest.executor.SequentialForestUpdateExecutor;
 import org.streamingalgorithms.randomcutforest.imputation.ConditionalSampleSummarizer;
+import org.streamingalgorithms.randomcutforest.imputation.ImputeConfig;
+import org.streamingalgorithms.randomcutforest.imputation.ImputeConfig.Combination;
+import org.streamingalgorithms.randomcutforest.imputation.ImputeConfig.Completion;
 import org.streamingalgorithms.randomcutforest.imputation.ImputeVisitor;
 import org.streamingalgorithms.randomcutforest.inspect.NearNeighborVisitor;
 import org.streamingalgorithms.randomcutforest.interpolation.AnisotropicLocalVisitor;
@@ -283,15 +287,16 @@ public class RandomCutForest {
 
     /**
      * Imputation's working state, kept across calls on the sequential path (see
-     * {@link #reusesImputation}): one root walk re-armed per query, one view, and
-     * per tree the leaf its walk settles on. Not part of the forest's state.
+     * {@link #reusesImputation}): one root walk re-armed per query, one view, per
+     * tree the leaf its walk settles on, and the query an extrapolation step walks
+     * with. Not part of the forest's state.
      */
     private ImputeVisitor imputeRoot;
     private NodeView imputeView;
     private int[] imputeLeaves;
     private float[] imputeValues;
     private long[] imputeKeys;
-    private float[] imputeOnes;
+    private float[] imputeQuery;
     private final float[] imputeQuantiles = new float[3];
 
     /**
@@ -326,8 +331,8 @@ public class RandomCutForest {
         IStateCoordinator<Integer, float[]> stateCoordinator = new PointStoreCoordinator<>(tempStore);
         ComponentList<Integer, float[]> components = new ComponentList<>(numberOfTrees);
         for (int i = 0; i < numberOfTrees; i++) {
-            ITree<Integer, float[]> tree = new RandomCutTree.Builder().capacity(sampleSize)
-                    .randomSeed(random.nextLong()).pointStoreView(tempStore)
+            ITree<Integer, float[]> tree = checkNotNull(builder.treeBuilder.get(), "treeBuilder must supply a builder")
+                    .capacity(sampleSize).randomSeed(random.nextLong()).pointStoreView(tempStore)
                     .boundingBoxCacheFraction(boundingBoxCacheFraction).centerOfMassEnabled(centerOfMassEnabled)
                     .storeSequenceIndexesEnabled(storeSequenceIndexesEnabled).outputAfter(1).build();
 
@@ -412,8 +417,8 @@ public class RandomCutForest {
     /**
      * @return a new RandomCutForest builder.
      */
-    public static Builder builder() {
-        return new Builder();
+    public static Builder<?> builder() {
+        return new Builder<>();
     }
 
     /**
@@ -676,6 +681,32 @@ public class RandomCutForest {
         checkArgument(0 <= timeDecay, "timeDecay must be greater than or equal to 0");
         this.timeDecay = timeDecay;
         updateExecutor.getComponents().forEach(c -> c.setConfig(Config.TIME_DECAY, timeDecay));
+    }
+
+    /**
+     * The completion of the point's missing coordinates under the combination: the
+     * conditional summary over the last of shingleSize blocks (all coordinates for
+     * one), and the values the combination reads from it; one traversal of the
+     * forest. MEDIAN and TYPICAL read getConditionalFieldSummary, NET and
+     * ENERGY_NET the conditional field before it is summarized. Before the forest
+     * is ready, an empty summary and its median.
+     */
+    private Completion imputeBlock(float[] point, int[] missingIndexes, double centrality, int shingleSize,
+            Combination combination) {
+        if ((combination == Combination.NET || combination == Combination.ENERGY_NET) && isOutputReady()) {
+            checkArgument(centrality >= 0, " cannot be negative");
+            checkArgument(centrality <= 1, "centrality needs to be in range [0,1]");
+            checkArgument(point != null, " cannot be null");
+            ConditionalSampleSummarizer summarizer = new ConditionalSampleSummarizer(
+                    transformIndices(missingIndexes, point.length), transformToShingledPoint(point), centrality, false,
+                    1, 0, shingleSize, stateCoordinator.getStore());
+            return ImputeConfig.complete(combination, summarizer,
+                    getConditionalField(point, missingIndexes, centrality));
+        }
+        boolean typical = (combination == Combination.TYPICAL);
+        SampleSummary summary = getConditionalFieldSummary(point, missingIndexes, 1, 0, typical, false, centrality,
+                shingleSize);
+        return ImputeConfig.read(typical ? Combination.TYPICAL : Combination.MEDIAN, summary);
     }
 
     public void setMultiRead(boolean multiRead) {
@@ -1230,6 +1261,49 @@ public class RandomCutForest {
     }
 
     /**
+     * Read-only: for each tree, the L1 distance, over the coordinates that are not
+     * missing, between the point and the leaf the tree's imputation walk settles
+     * on; the distances of {@link #getConditionalField}, without the points. Empty
+     * before the forest is ready.
+     *
+     * @param point          A point with missing values.
+     * @param missingIndexes The indexes of the missing values in the point.
+     * @param centrality     as for {@link #getConditionalField}
+     * @return one distance per tree
+     */
+    public double[] getConditionalFieldDistances(float[] point, int[] missingIndexes, double centrality) {
+        List<ConditionalTreeSample> field = getConditionalField(point, missingIndexes, centrality);
+        double[] distances = new double[field.size()];
+        for (int i = 0; i < distances.length; i++) {
+            distances[i] = field.get(i).distance;
+        }
+        return distances;
+    }
+
+    /**
+     * Read-only: for each tree, the partition energy of the leaf the tree's
+     * imputation walk settles on ({@link ConditionalTreeSample#energy}): the range
+     * of the smallest box on the walk that holds both the completed query and the
+     * leaf, the completed query being the query with the leaf's missing values; if
+     * no box on the walk holds it, the range of the root box after it is enlarged
+     * to hold it. It is neither the anomaly rank nor an evaluation of the forest's
+     * combined completion. Empty before the forest is ready.
+     *
+     * @param point          A point with missing values.
+     * @param missingIndexes The indexes of the missing values in the point.
+     * @param centrality     as for {@link #getConditionalField}
+     * @return one energy per tree
+     */
+    public double[] getConditionalFieldEnergies(float[] point, int[] missingIndexes, double centrality) {
+        List<ConditionalTreeSample> field = getConditionalField(point, missingIndexes, centrality);
+        double[] energies = new double[field.size()];
+        for (int i = 0; i < energies.length; i++) {
+            energies[i] = field.get(i).energy;
+        }
+        return energies;
+    }
+
+    /**
      * The function returns summary statistics of points close to a query point
      * (with possible missing values). The statics can perform an optional
      * multicentroid clustering
@@ -1284,7 +1358,7 @@ public class RandomCutForest {
      */
 
     public float[] imputeMissingValues(float[] point, int[] missingIndexes) {
-        return imputeMissingValues(point, missingIndexes, null);
+        return imputeMissingValues(point, missingIndexes, null, ImputeConfig.DEFAULT);
     }
 
     /**
@@ -1300,8 +1374,32 @@ public class RandomCutForest {
      * @return the imputed point: buffer, if one was given
      */
     public float[] imputeMissingValues(float[] point, int[] missingIndexes, float[] buffer) {
+        return imputeMissingValues(point, missingIndexes, buffer, ImputeConfig.DEFAULT);
+    }
+
+    /**
+     * As {@link #imputeMissingValues(float[], int[], float[])}, the missing
+     * coordinates filled as the configuration combines the trees' completions.
+     *
+     * @param point          the point, with arbitrary values at the missing indexes
+     * @param missingIndexes the indexes to impute
+     * @param buffer         an array of {@link #getDimensions()} to write into, or
+     *                       null
+     * @param config         how the completions are combined; DEFAULT is the median
+     * @return the imputed point: buffer, if one was given
+     */
+    public float[] imputeMissingValues(float[] point, int[] missingIndexes, float[] buffer, ImputeConfig config) {
         checkArgument(buffer == null || buffer.length == dimensions, () -> "buffer must have length " + dimensions);
         checkArgument(buffer == null || buffer != point, "the buffer must not be the point");
+        checkNotNull(config, "config must not be null");
+        if (!config.isMedian() && isOutputReady()) {
+            float[] imputed = imputeBlock(point, missingIndexes, 1.0, 1, config.getCombination()).values;
+            if (buffer == null) {
+                return Arrays.copyOf(imputed, dimensions);
+            }
+            System.arraycopy(imputed, 0, buffer, 0, dimensions);
+            return buffer;
+        }
         if (!reusesImputation() || !isOutputReady()) {
             float[] median = getConditionalFieldSummary(point, missingIndexes, 1, 0, false, false, 1.0, 1).median;
             if (buffer == null) {
@@ -1416,8 +1514,6 @@ public class RandomCutForest {
             imputeLeaves = new int[trees];
             imputeValues = new float[trees];
             imputeKeys = new long[trees];
-            imputeOnes = new float[trees];
-            Arrays.fill(imputeOnes, 1f);
         }
         imputeRoot.rearm(shingled, lifted, centrality);
         imputeView.set(shingled);
@@ -1440,9 +1536,25 @@ public class RandomCutForest {
         for (int t = 0; t < trees; t++) {
             imputeValues[t] = store.valueAt(imputeLeaves[t], i);
         }
-        SampleSummary.pickUnitWeights(imputeValues, trees, SampleSummary.DEFAULT_PERCENTILE, imputeKeys, imputeOnes,
-                imputeQuantiles);
+        ImputeConfig.quantiles(imputeValues, trees, SampleSummary.DEFAULT_PERCENTILE, imputeKeys, imputeQuantiles);
         return imputeQuantiles;
+    }
+
+    /**
+     * The query an extrapolation step walks the trees with: the point, of the
+     * forest's dimensions, as the trees see it, in a buffer the next step
+     * overwrites (a new array for a store that writes no buffer).
+     */
+    private float[] walkQuery(float[] point) {
+        IPointStore<?, float[]> store = stateCoordinator.getStore();
+        if (!(store instanceof PointStore)) {
+            return transformToShingledPoint(point);
+        }
+        if (imputeQuery == null) {
+            imputeQuery = new float[dimensions];
+        }
+        ((PointStore) store).transformToShingledPoint(point, imputeQuery);
+        return imputeQuery;
     }
 
     // number of missing values is redundant
@@ -1489,6 +1601,16 @@ public class RandomCutForest {
     // etc.
     public RangeVector extrapolateWithRanges(float[] point, int horizon, int blockSize, boolean cyclic,
             int shingleIndex, double centrality) {
+        return extrapolateWithRanges(point, horizon, blockSize, cyclic, shingleIndex, centrality, ImputeConfig.DEFAULT);
+    }
+
+    /**
+     * As {@link #extrapolateWithRanges(float[], int, int, boolean, int, double)},
+     * each block filled as the configuration combines the trees' completions.
+     */
+    public RangeVector extrapolateWithRanges(float[] point, int horizon, int blockSize, boolean cyclic,
+            int shingleIndex, double centrality, ImputeConfig config) {
+        checkNotNull(config, "config must not be null");
         checkArgument(0 < blockSize && blockSize < dimensions,
                 "blockSize must be between 0 and dimensions (exclusive)");
         checkArgument(dimensions % blockSize == 0, "dimensions must be evenly divisible by blockSize");
@@ -1500,9 +1622,11 @@ public class RandomCutForest {
         float[] queryPoint = Arrays.copyOf(point, dimensions);
 
         if (cyclic) {
-            extrapolateBasicCyclic(result, horizon, blockSize, shingleIndex, queryPoint, missingIndexes, centrality);
+            extrapolateBasicCyclic(result, horizon, blockSize, shingleIndex, queryPoint, missingIndexes, centrality,
+                    config.getCombination());
         } else {
-            extrapolateBasicSliding(result, horizon, blockSize, queryPoint, missingIndexes, centrality);
+            extrapolateBasicSliding(result, horizon, blockSize, queryPoint, missingIndexes, centrality,
+                    config.getCombination());
         }
 
         return result;
@@ -1559,56 +1683,65 @@ public class RandomCutForest {
 
     void extrapolateBasicSliding(RangeVector result, int horizon, int blockSize, float[] queryPoint,
             int[] missingIndexes, double centrality) {
-        int resultIndex = 0;
+        extrapolateBasicSliding(result, horizon, blockSize, queryPoint, missingIndexes, centrality, Combination.MEDIAN);
+    }
 
-        Arrays.fill(missingIndexes, 0);
+    void extrapolateBasicSliding(RangeVector result, int horizon, int blockSize, float[] queryPoint,
+            int[] missingIndexes, double centrality, Combination combination) {
+        int resultIndex = 0;
+        int tail = dimensions - blockSize;
         for (int y = 0; y < blockSize; y++) {
-            missingIndexes[y] = dimensions - blockSize + y;
+            missingIndexes[y] = tail + y;
         }
+        // the missing block is the last at every step
+        int[] lifted = transformIndices(missingIndexes, queryPoint.length);
+        boolean median = (combination == Combination.MEDIAN) && reusesImputation();
 
         for (int k = 0; k < horizon; k++) {
             // shift all entries in the query point left by 1 block
-            System.arraycopy(queryPoint, blockSize, queryPoint, 0, dimensions - blockSize);
+            System.arraycopy(queryPoint, blockSize, queryPoint, 0, tail);
 
-            if (reusesImputation() && isOutputReady()) {
+            if (median && isOutputReady()) {
                 // the summary's output is the last block, the missing coordinates
-                int trees = conditionalLeaves(transformToShingledPoint(queryPoint),
-                        transformIndices(missingIndexes, queryPoint.length), centrality);
+                int trees = conditionalLeaves(walkQuery(queryPoint), lifted, centrality);
                 for (int y = 0; y < blockSize; y++) {
-                    float[] q = imputedQuantiles(dimensions - blockSize + y, trees);
-                    result.values[resultIndex] = queryPoint[dimensions - blockSize + y] = q[1];
+                    float[] q = imputedQuantiles(tail + y, trees);
+                    result.values[resultIndex] = queryPoint[tail + y] = q[1];
                     result.lower[resultIndex] = q[0];
                     result.upper[resultIndex] = q[2];
                     resultIndex++;
                 }
                 continue;
             }
-            SampleSummary imputedSummary = getConditionalFieldSummary(queryPoint, missingIndexes, 1, 0, false, false,
-                    centrality, dimensions / blockSize);
-            for (int y = 0; y < blockSize; y++) {
-                result.values[resultIndex] = queryPoint[dimensions - blockSize + y] = imputedSummary.median[y];
-                result.lower[resultIndex] = imputedSummary.lower[y];
-                result.upper[resultIndex] = imputedSummary.upper[y];
-                resultIndex++;
-            }
+            Completion completion = imputeBlock(queryPoint, missingIndexes, centrality, dimensions / blockSize,
+                    combination);
+            ImputeConfig.copyBlock(completion.values, completion.summary.lower, completion.summary.upper, 0, blockSize,
+                    queryPoint, tail, result, resultIndex);
+            resultIndex += blockSize;
         }
     }
 
     void extrapolateBasicCyclic(RangeVector result, int horizon, int blockSize, int shingleIndex, float[] queryPoint,
             int[] missingIndexes, double centrality) {
+        extrapolateBasicCyclic(result, horizon, blockSize, shingleIndex, queryPoint, missingIndexes, centrality,
+                Combination.MEDIAN);
+    }
+
+    void extrapolateBasicCyclic(RangeVector result, int horizon, int blockSize, int shingleIndex, float[] queryPoint,
+            int[] missingIndexes, double centrality, Combination combination) {
 
         int resultIndex = 0;
         int currentPosition = shingleIndex;
-        Arrays.fill(missingIndexes, 0);
+        boolean median = (combination == Combination.MEDIAN) && reusesImputation();
 
         for (int k = 0; k < horizon; k++) {
             for (int y = 0; y < blockSize; y++) {
                 missingIndexes[y] = (currentPosition + y) % dimensions;
             }
 
-            if (reusesImputation() && isOutputReady()) {
+            if (median && isOutputReady()) {
                 // the summary's output is every coordinate; the known ones are the query's
-                float[] shingled = transformToShingledPoint(queryPoint);
+                float[] shingled = walkQuery(queryPoint);
                 int trees = conditionalLeaves(shingled, transformIndices(missingIndexes, queryPoint.length),
                         centrality);
                 checkKnownFinite(shingled);
@@ -1624,17 +1757,16 @@ public class RandomCutForest {
                 currentPosition = (currentPosition + blockSize) % dimensions;
                 continue;
             }
-            SampleSummary imputedSummary = getConditionalFieldSummary(queryPoint, missingIndexes, 1, 0, false, false,
-                    centrality, 1);
-
-            for (int y = 0; y < blockSize; y++) {
-                result.values[resultIndex] = queryPoint[(currentPosition + y)
-                        % dimensions] = imputedSummary.median[(currentPosition + y) % dimensions];
-                result.lower[resultIndex] = imputedSummary.lower[(currentPosition + y) % dimensions];
-                result.upper[resultIndex] = imputedSummary.upper[(currentPosition + y) % dimensions];
-                resultIndex++;
+            Completion completion = imputeBlock(queryPoint, missingIndexes, centrality, 1, combination);
+            // the block wraps at the end of the shingle: at most two runs
+            int first = Math.min(blockSize, dimensions - currentPosition);
+            ImputeConfig.copyBlock(completion.values, completion.summary.lower, completion.summary.upper,
+                    currentPosition, first, queryPoint, currentPosition, result, resultIndex);
+            if (first < blockSize) {
+                ImputeConfig.copyBlock(completion.values, completion.summary.lower, completion.summary.upper, 0,
+                        blockSize - first, queryPoint, 0, result, resultIndex + first);
             }
-
+            resultIndex += blockSize;
             currentPosition = (currentPosition + blockSize) % dimensions;
         }
     }
@@ -1825,6 +1957,7 @@ public class RandomCutForest {
         private boolean directLocationMapEnabled = DEFAULT_DIRECT_LOCATION_MAP;
         private double boundingBoxCacheFraction = DEFAULT_BOUNDING_BOX_CACHE_FRACTION;
         private int shingleSize = DEFAULT_SHINGLE_SIZE;
+        private Supplier<? extends RandomCutTree.Builder<?>> treeBuilder = RandomCutTree.Builder::new;
 
         private boolean internalShinglingEnabled = DEFAULT_INTERNAL_SHINGLING_ENABLED;
         protected boolean internalRotationEnabled = DEFAULT_INTERNAL_ROTATION_ENABLED;
@@ -1923,6 +2056,20 @@ public class RandomCutForest {
 
         public T initialAcceptFraction(double initialAcceptFraction) {
             this.initialAcceptFraction = initialAcceptFraction;
+            return (T) this;
+        }
+
+        /**
+         * Use a supplied builder for each tree in the forest. The forest configures the
+         * builder with its point store, sample size, per-tree seed, cache fraction,
+         * center of mass and sequence index settings, and sets the tree's output
+         * threshold to one.
+         *
+         * @param treeBuilder supplies a fresh tree builder for each tree
+         * @return this forest builder
+         */
+        public T treeBuilder(Supplier<? extends RandomCutTree.Builder<?>> treeBuilder) {
+            this.treeBuilder = checkNotNull(treeBuilder, "treeBuilder must not be null");
             return (T) this;
         }
 

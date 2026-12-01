@@ -104,7 +104,8 @@ public final class VectorSupportLegacy {
 
     /** @see VectorSupport#addSlice */
     public static double addSlice(float[] values, int offset, int dimensions, float[] other, int otherOffset) {
-        return addSliceRange(values, offset, other, otherOffset, 0, 2 * dimensions);
+        addSliceRange(values, offset, other, otherOffset, 0, 2 * dimensions);
+        return rangeSum(values, offset, dimensions);
     }
 
     /** @see VectorSupport#contains */
@@ -162,7 +163,18 @@ public final class VectorSupportLegacy {
 
     /** @see VectorSupport#addPointInPlace */
     public static double addPointInPlace(float[] values, int offset, int dim, float[] point, int pOff) {
-        return addPointRange(values, offset, dim, point, pOff, 0, dim);
+        addPointRange(values, offset, dim, point, pOff, 0, dim);
+        return rangeSum(values, offset, dim);
+    }
+
+    // Bounds are laid out as maxima followed by negated minima. Use one
+    // summation order for both box unions and point insertions.
+    static double rangeSum(float[] values, int offset, int dimensions) {
+        double sum = 0;
+        for (int i = 0; i < dimensions; i++) {
+            sum += (double) values[offset + i] + values[offset + dimensions + i];
+        }
+        return sum;
     }
 
     /** @see VectorSupport#gapInto */
@@ -488,6 +500,48 @@ public final class VectorSupportLegacy {
         double s = (s0 + s1) + (s2 + s3);
         for (; i < to; i++) {
             float d = a[i] - b[i];
+            s += (double) d * d;
+        }
+        return s;
+    }
+
+    /**
+     * l1Range between a[aOff ..) and b[bOff ..) over n coordinates, in the same
+     * order: with aOff = bOff = 0 it is l1Range(a, b, 0, n) bit for bit.
+     */
+    public static double l1RangeAt(float[] a, int aOff, float[] b, int bOff, int n) {
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        int i = 0;
+        final int bound = n & ~3;
+        for (; i < bound; i += 4) {
+            s0 += Math.abs(a[aOff + i] - b[bOff + i]);
+            s1 += Math.abs(a[aOff + i + 1] - b[bOff + i + 1]);
+            s2 += Math.abs(a[aOff + i + 2] - b[bOff + i + 2]);
+            s3 += Math.abs(a[aOff + i + 3] - b[bOff + i + 3]);
+        }
+        double s = (s0 + s1) + (s2 + s3);
+        for (; i < n; i++) {
+            s += Math.abs(a[aOff + i] - b[bOff + i]);
+        }
+        return s;
+    }
+
+    /** l2SqRange at offsets, as l1RangeAt is l1Range at offsets. */
+    public static double l2SqRangeAt(float[] a, int aOff, float[] b, int bOff, int n) {
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0, s3 = 0.0;
+        int i = 0;
+        final int bound = n & ~3;
+        for (; i < bound; i += 4) {
+            float d0 = a[aOff + i] - b[bOff + i], d1 = a[aOff + i + 1] - b[bOff + i + 1];
+            float d2 = a[aOff + i + 2] - b[bOff + i + 2], d3 = a[aOff + i + 3] - b[bOff + i + 3];
+            s0 += (double) d0 * d0;
+            s1 += (double) d1 * d1;
+            s2 += (double) d2 * d2;
+            s3 += (double) d3 * d3;
+        }
+        double s = (s0 + s1) + (s2 + s3);
+        for (; i < n; i++) {
+            float d = a[aOff + i] - b[bOff + i];
             s += (double) d * d;
         }
         return s;

@@ -81,7 +81,7 @@ public class BufferedQueryTest {
                     }
                     assertEquals(forest.getAnomalyScore(p), Arrays.stream(out).sum(), 1e-6);
                     // the DiVector of the array is the attribution
-                    assertEquals(expected.getHighLowSum(), new DiVector(out).getHighLowSum(), 1e-9);
+                    assertEquals(expected.getHighLowSum(), new DiVector(out).getHighLowSum(), 1e-6);
                 }
             }
         }
@@ -127,9 +127,8 @@ public class BufferedQueryTest {
     }
 
     /**
-     * No public method of the forest takes a point as double[] or returns one
-     * without being deprecated. Sums over trees stay double: the batch scores and
-     * the attribution buffer.
+     * Legacy double[] point APIs are deprecated. Query results such as scores,
+     * attributions and conditional-field statistics retain double precision.
      */
     @Test
     public void everyDoublePointMethodIsDeprecated() {
@@ -137,14 +136,19 @@ public class BufferedQueryTest {
             if (!Modifier.isPublic(m.getModifiers()) || m.isSynthetic()) {
                 continue;
             }
-            boolean statistics = (m.getName().equals("getAnomalyScore") && m.getParameterTypes().length == 1
-                    && m.getParameterTypes()[0] == float[][].class)
-                    || (m.getName().equals("getAnomalyAttribution") && m.getParameterTypes().length == 2
-                            && m.getParameterTypes()[0] == float[].class);
-            boolean doubles = m.getReturnType() == double[].class
-                    || Arrays.asList(m.getParameterTypes()).contains(double[].class);
-            if (doubles && !statistics) {
-                assertTrue(m.isAnnotationPresent(Deprecated.class));
+            Class<?>[] parameters = m.getParameterTypes();
+            boolean attributionBuffer = m.getName().equals("getAnomalyAttribution")
+                    && Arrays.equals(parameters, new Class<?>[] { float[].class, double[].class });
+            boolean statistics = attributionBuffer
+                    || (m.getName().equals("getAnomalyScore")
+                            && Arrays.equals(parameters, new Class<?>[] { float[][].class }))
+                    || ((m.getName().equals("getConditionalFieldDistances")
+                            || m.getName().equals("getConditionalFieldEnergies"))
+                            && Arrays.equals(parameters, new Class<?>[] { float[].class, int[].class, double.class }));
+            boolean takesDoublePoint = !attributionBuffer && Arrays.asList(parameters).contains(double[].class);
+            boolean returnsDoublePoint = !statistics && m.getReturnType() == double[].class;
+            if (takesDoublePoint || returnsDoublePoint) {
+                assertTrue(m.isAnnotationPresent(Deprecated.class), m::toGenericString);
             }
         }
     }

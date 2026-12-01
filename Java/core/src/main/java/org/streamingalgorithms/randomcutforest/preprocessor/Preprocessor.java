@@ -342,17 +342,10 @@ public class Preprocessor implements IPreprocessor {
         boolean requireForest = (imputationMethod == RCF || mode != ForestMode.STANDARD);
         checkArgument(!requireForest || forest != null, "need a forest");
 
+        double[] newInput = fillMissing(inputPoint, missing);
         if (!requireForest) {
-            // the input is read, not changed, by the transform
-            double[] newInput = (missing == null && inputPoint.length == inputLength) ? inputPoint
-                    : Arrays.copyOf(inputPoint, inputLength);
-            if (missing != null) {
-                double[] values = (defaultFill != null) ? defaultFill : getShingledInput(shingleSize - 1);
-                for (int j : missing) {
-                    newInput[j] = values[j];
-                }
-            }
-            float[] scaledInput = getScaledInput(newInput, timestamp);
+            float[] scaledInput = getScaledInput(
+                    newInput.length == inputLength ? newInput : Arrays.copyOf(newInput, inputLength), timestamp);
             if (scaledInput == null) {
                 return null;
             }
@@ -365,7 +358,7 @@ public class Preprocessor implements IPreprocessor {
             System.arraycopy(scaledInput, 0, point, dimension - inputLength, inputLength);
             return point;
         } else {
-            float[] scaledInput = getScaledInput(inputPoint, timestamp);
+            float[] scaledInput = getScaledInput(newInput, timestamp);
             float[] point = null;
 
             if (scaledInput != null) {
@@ -382,12 +375,15 @@ public class Preprocessor implements IPreprocessor {
                         System.arraycopy(scaledInput, 0, point, dimension - scaledInput.length, scaledInput.length);
                     }
                 }
-                if (missing != null) {
+                if (imputationMethod == RCF && forest.isOutputReady() && missing != null && missing.length > 0) {
                     int[] newMissing = Arrays.copyOf(missing, missing.length);
                     for (int i = 0; i < missing.length; i++) {
                         newMissing[i] = missing[i] + dimension - scaledInput.length;
                     }
-                    point = forest.imputeMissingValues(point, newMissing);
+                    float[] completed = forest.imputeMissingValues(point, newMissing);
+                    for (int coordinate : newMissing) {
+                        point[coordinate] = completed[coordinate];
+                    }
                 }
             }
             if (point != null && buffer != null && buffer.length == point.length) {
@@ -396,6 +392,18 @@ public class Preprocessor implements IPreprocessor {
             }
             return point;
         }
+    }
+
+    protected double[] fillMissing(double[] input, int[] missing) {
+        if (missing == null || missing.length == 0) {
+            return input;
+        }
+        double[] filled = Arrays.copyOf(input, inputLength);
+        double[] previous = (defaultFill != null) ? defaultFill : getShingledInput(shingleSize - 1);
+        for (int coordinate : missing) {
+            filled[coordinate] = previous[coordinate];
+        }
+        return filled;
     }
 
     public double[] getScale() {
@@ -470,7 +478,17 @@ public class Preprocessor implements IPreprocessor {
 
     public void update(double[] point, float[] rcfPoint, long timestamp, int[] missing, RandomCutForest forest) {
 
-        updateState(point, rcfPoint, timestamp, previousTimeStamps[shingleSize - 1], missing);
+        double[] filled = fillMissing(point, missing);
+        if (filled != point && imputationMethod == RCF && forest != null && forest.isOutputReady()
+                && rcfPoint != null) {
+            int end = rcfPoint.length - ((mode == ForestMode.TIME_AUGMENTED) ? 1 : 0);
+            float[] completed = Arrays.copyOfRange(rcfPoint, end - inputLength, end);
+            transformer.invertInPlace(completed, getShingledInput(shingleSize - 1));
+            for (int coordinate : missing) {
+                filled[coordinate] = completed[coordinate];
+            }
+        }
+        updateState(filled, rcfPoint, timestamp, previousTimeStamps[shingleSize - 1], missing);
         ++valuesSeen;
         double miss = (missing == null) ? 0 : missing.length;
         dataQuality[0].update(1 - 1.0 * miss / inputLength);
@@ -567,7 +585,9 @@ public class Preprocessor implements IPreprocessor {
             int length = lastShingledInput.length / shingleSize;
             for (int i = 0; i < length; i++) {
                 double currentValue = (reference.length == dimension) ? reference[startPosition + i] : reference[i];
-                values[i] = (point[startPosition + i] == newPoint[startPosition + i]) ? currentValue : values[i];
+                if (Double.isFinite(currentValue) && point[startPosition + i] == newPoint[startPosition + i]) {
+                    values[i] = currentValue;
+                }
             }
         }
         if (mode == ForestMode.TIME_AUGMENTED) {

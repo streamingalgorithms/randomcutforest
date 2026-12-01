@@ -49,6 +49,24 @@ import org.streamingalgorithms.randomcutforest.tree.VectorSupport;
  * materializing boxes, and {@link #aboveWalk} sees each remaining ancestor
  * without one. A reader's own stop is an index into the transcript, not the end
  * of the walk.
+ *
+ * <p>
+ * Each level also keeps the two sums the cut probability is made of, the gap
+ * sum and the range of the box with the query, so that readers do not recompute
+ * them. With face weights ({@link #setFaceWeights}, 2 * dimension floats in the
+ * [high, low] layout of {@link VectorSupport#gapIntoWeighted}) the probability,
+ * the two sums and the vertex's range are the weighted ones; without (null, the
+ * default) they are the unweighted ones, by the kernels used before weights
+ * existed.
+ *
+ * <p>
+ * A reader that asks for it ({@link #recordsAbove}) gets the levels above the
+ * first box that holds the query as light levels: every ancestor's box holds
+ * the query too, so its cut probability and gap sum are 0 and its range with
+ * the query is its own range, which a tree that caches its boxes gives without
+ * materializing one. A light level has no bounds, except the root's, which is
+ * copied for the readers' reach at the top. Light levels need the tree's box
+ * cache and no face weights; otherwise every level is recorded in full.
  */
 public abstract class SeparationVisitor<R> extends RFVisitor<R> {
 
@@ -63,8 +81,14 @@ public abstract class SeparationVisitor<R> extends RFVisitor<R> {
     private float[] bounds; // leaf first, len per level
     private double[] cut;
     private double[] mass;
+    private double[] nodeRange; // the range sum of the vertex's whole box
+    private double[] gapSum; // the query's gap beyond the box, summed over the faces
+    private double[] withQuery; // the range of the box with the query
     private int levels;
     private boolean pointEqualsLeaf;
+    private boolean light; // this tree: the levels above the first box holding the query are light
+    private float[] faceWeights; // null: unweighted
+    private final double[] weighted = new double[2]; // scratch for the weighted kernel
 
     protected SeparationVisitor(int dimension) {
         this.dim = dimension;
@@ -74,6 +98,42 @@ public abstract class SeparationVisitor<R> extends RFVisitor<R> {
         this.bounds = new float[INITIAL_CAPACITY * len];
         this.cut = new double[INITIAL_CAPACITY];
         this.mass = new double[INITIAL_CAPACITY];
+        this.nodeRange = new double[INITIAL_CAPACITY];
+        this.gapSum = new double[INITIAL_CAPACITY];
+        this.withQuery = new double[INITIAL_CAPACITY];
+    }
+
+    /**
+     * Face weights for the cut probabilities and the sums of every later walk, 2 *
+     * dimension floats in the [high, low] layout; null for none.
+     */
+    public void setFaceWeights(float[] faceWeights) {
+        if (faceWeights != null && faceWeights.length != len) {
+            throw new IllegalArgumentException("face weights need " + len + " entries");
+        }
+        this.faceWeights = faceWeights;
+    }
+
+    /** The weight of face k, 1 without face weights. */
+    protected final double faceWeight(int k) {
+        return (faceWeights == null) ? 1.0 : faceWeights[k];
+    }
+
+    /**
+     * True for a reader that takes the levels above the first box holding the query
+     * as light levels; false by default.
+     */
+    protected boolean recordsAbove() {
+        return false;
+    }
+
+    /**
+     * The mass up to which a reader that takes light levels still needs every box:
+     * the walk turns light only above the first box holding the query and this
+     * mass. 0 by default.
+     */
+    protected double fullBoxesToMass() {
+        return 0.0;
     }
 
     /**
@@ -82,8 +142,22 @@ public abstract class SeparationVisitor<R> extends RFVisitor<R> {
      */
     protected abstract boolean levelRecorded(int level);
 
-    /** Each ancestor above the end of the walk, whose box is not materialized. */
+    /**
+     * Each ancestor above the end of the walk, whose box is not materialized: a
+     * light level when the reader takes them, nothing otherwise.
+     */
     protected void aboveWalk(INodeView node, int depthOfNode) {
+        if (!light) {
+            return;
+        }
+        double whole = node.getRangeSum();
+        ensureCapacity();
+        if (depthOfNode == 0) {
+            // the root: its box holds the query, so the box with the query is its box
+            ArrayBox root = (ArrayBox) node.getBoundingBox();
+            System.arraycopy(root.values, root.offset, bounds, levels * len, len);
+        }
+        record(0.0, node.getMass(), whole, 0.0, whole);
     }
 
     @Override
@@ -92,6 +166,7 @@ public abstract class SeparationVisitor<R> extends RFVisitor<R> {
         pointInsideBox = false;
         shadowBoxActive = false;
         pointEqualsLeaf = false;
+        light = false;
     }
 
     @Override
@@ -99,8 +174,11 @@ public abstract class SeparationVisitor<R> extends RFVisitor<R> {
         float[] leaf = leafNode.getLeafPoint();
         float[] expanded = leafNode.expanded();
         System.arraycopy(expanded, 0, query, 0, len);
+        light = recordsAbove() && faceWeights == null && leafNode.isRangeSumCached();
         double s = VectorSupport.signedGapInto(expanded, 0, +1f, leaf, 0, gap, 0, dim)
                 + VectorSupport.signedGapInto(expanded, dim, -1f, leaf, 0, gap, dim, dim);
+        // a leaf box has zero range: its range with the query is the gap
+        double ws = (faceWeights == null) ? s : VectorSupport.weightedGapSum(gap, len, faceWeights, 0);
         ensureCapacity();
         int base = levels * len;
         for (int i = 0; i < dim; i++) {
@@ -110,7 +188,7 @@ public abstract class SeparationVisitor<R> extends RFVisitor<R> {
         // A leaf box has zero range, so any gap separates the query surely. With
         // no gap the query is the leaf's point; the walk goes on with the shadow box.
         pointEqualsLeaf = !(s > 0);
-        record(pointEqualsLeaf ? 0.0 : 1.0, leafNode.getMass());
+        record(pointEqualsLeaf ? 0.0 : 1.0, leafNode.getMass(), 0.0, ws, ws);
     }
 
     @Override
@@ -120,26 +198,52 @@ public abstract class SeparationVisitor<R> extends RFVisitor<R> {
             return;
         }
         ArrayBox small;
-        double s;
+        double s, whole, range;
         if (pointEqualsLeaf) {
             // The vertex without the query's leaf; the vertex's own box is that
             // shadow with the query added, so the gap is the query's beyond it.
             small = growShadow((ArrayBox) node.getSiblingBoundingBox());
             ArrayBox large = (ArrayBox) node.getBoundingBox();
-            s = VectorSupport.gapInto(large.values, large.offset, small.values, small.offset, gap, 0, len);
+            if (faceWeights == null) {
+                s = VectorSupport.gapInto(large.values, large.offset, small.values, small.offset, gap, 0, len);
+                whole = large.getRangeSum();
+                range = small.getRangeSum() + s;
+            } else {
+                VectorSupport.gapIntoWeighted(large.values, large.offset, small.values, small.offset, gap, 0, len,
+                        faceWeights, 0, weighted);
+                s = weighted[0];
+                range = weighted[1] + weighted[0];
+                whole = range;
+            }
         } else {
             small = (ArrayBox) node.getBoundingBox();
-            s = VectorSupport.gapInto(node.expanded(), 0, small.values, small.offset, gap, 0, len);
+            if (faceWeights == null) {
+                s = VectorSupport.gapInto(node.expanded(), 0, small.values, small.offset, gap, 0, len);
+                whole = small.getRangeSum();
+                range = whole + s;
+            } else {
+                VectorSupport.gapIntoWeighted(node.expanded(), 0, small.values, small.offset, gap, 0, len, faceWeights,
+                        0, weighted);
+                s = weighted[0];
+                whole = weighted[1];
+                range = whole + s;
+            }
         }
-        double range = small.getRangeSum() + s;
         ensureCapacity();
         System.arraycopy(small.values, small.offset, bounds, levels * len, len);
-        record((range == 0.0) ? 0.0 : s / range, node.getMass());
+        record((range == 0.0) ? 0.0 : s / range, node.getMass(), whole, s, range);
+        // every ancestor's box holds this one: above it, the levels are light
+        if (light && !pointInsideBox && !(s > 0) && node.getMass() >= fullBoxesToMass()) {
+            pointInsideBox = true;
+        }
     }
 
-    private void record(double q, double m) {
+    private void record(double q, double m, double whole, double gaps, double range) {
         cut[levels] = q;
         mass[levels] = m;
+        nodeRange[levels] = whole;
+        gapSum[levels] = gaps;
+        withQuery[levels] = range;
         levels++;
         if (levelRecorded(levels - 1)) {
             pointInsideBox = true;
@@ -152,6 +256,9 @@ public abstract class SeparationVisitor<R> extends RFVisitor<R> {
             bounds = Arrays.copyOf(bounds, capacity * len);
             cut = Arrays.copyOf(cut, capacity);
             mass = Arrays.copyOf(mass, capacity);
+            nodeRange = Arrays.copyOf(nodeRange, capacity);
+            gapSum = Arrays.copyOf(gapSum, capacity);
+            withQuery = Arrays.copyOf(withQuery, capacity);
         }
     }
 
@@ -168,8 +275,32 @@ public abstract class SeparationVisitor<R> extends RFVisitor<R> {
         return cut[level];
     }
 
+    /**
+     * The range sum of the whole box of the vertex at this level, the query's leaf
+     * included and the query not; 0 at the leaf.
+     */
+    protected final double nodeRange(int level) {
+        return nodeRange[level];
+    }
+
     protected final double mass(int level) {
         return mass[level];
+    }
+
+    /**
+     * The query's gap beyond the box at this level, summed over the faces (weighted
+     * with face weights); 0 at a light level.
+     */
+    protected final double gapSum(int level) {
+        return gapSum[level];
+    }
+
+    /**
+     * The range of the box at this level with the query added (weighted with face
+     * weights); at a light level the vertex's own range.
+     */
+    protected final double withQuery(int level) {
+        return withQuery[level];
     }
 
     /** True when the query is a point stored at its leaf. */

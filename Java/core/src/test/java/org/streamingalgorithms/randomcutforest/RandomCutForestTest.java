@@ -63,6 +63,7 @@ import org.streamingalgorithms.randomcutforest.executor.PointStoreCoordinator;
 import org.streamingalgorithms.randomcutforest.executor.SamplerPlusTree;
 import org.streamingalgorithms.randomcutforest.executor.SequentialForestTraversalExecutor;
 import org.streamingalgorithms.randomcutforest.executor.SequentialForestUpdateExecutor;
+import org.streamingalgorithms.randomcutforest.imputation.ImputeConfig.Combination;
 import org.streamingalgorithms.randomcutforest.interpolation.InterpolationVisitor;
 import org.streamingalgorithms.randomcutforest.returntypes.ConditionalTreeSample;
 import org.streamingalgorithms.randomcutforest.returntypes.ConvergingAccumulator;
@@ -581,9 +582,9 @@ public class RandomCutForestTest {
     @Test
     public void testExtrapolateBasic() {
         doNothing().when(forest).extrapolateBasicCyclic(any(RangeVector.class), anyInt(), anyInt(), anyInt(),
-                any(float[].class), any(int[].class), anyDouble());
+                any(float[].class), any(int[].class), anyDouble(), eq(Combination.MEDIAN));
         doNothing().when(forest).extrapolateBasicSliding(any(RangeVector.class), anyInt(), anyInt(), any(float[].class),
-                any(int[].class), anyDouble());
+                any(int[].class), anyDouble(), eq(Combination.MEDIAN));
 
         double[] point = new double[] { 2.0, -3.0 };
         int horizon = 2;
@@ -593,17 +594,17 @@ public class RandomCutForestTest {
 
         forest.extrapolateBasic(point, horizon, blockSize, cyclic, shingleIndex);
         verify(forest).extrapolateBasicCyclic(any(RangeVector.class), eq(horizon), eq(blockSize), eq(shingleIndex),
-                any(float[].class), any(int[].class), anyDouble());
+                any(float[].class), any(int[].class), anyDouble(), eq(Combination.MEDIAN));
 
         forest.extrapolateBasic(point, horizon, blockSize, cyclic);
         verify(forest).extrapolateBasicCyclic(any(RangeVector.class), eq(horizon), eq(blockSize), eq(0),
-                any(float[].class), any(int[].class), anyDouble());
+                any(float[].class), any(int[].class), anyDouble(), eq(Combination.MEDIAN));
 
         cyclic = false;
         forest.extrapolateBasic(point, horizon, blockSize, cyclic, shingleIndex);
         forest.extrapolateBasic(point, horizon, blockSize, cyclic);
         verify(forest, times(2)).extrapolateBasicSliding(any(RangeVector.class), eq(horizon), eq(blockSize),
-                any(float[].class), any(int[].class), anyDouble());
+                any(float[].class), any(int[].class), anyDouble(), eq(Combination.MEDIAN));
     }
 
     @Test
@@ -640,21 +641,21 @@ public class RandomCutForestTest {
     @Test
     public void testExtrapolateBasicWithShingleBuilder() {
         doNothing().when(forest).extrapolateBasicCyclic(any(RangeVector.class), anyInt(), anyInt(), anyInt(),
-                any(float[].class), any(int[].class), anyDouble());
+                any(float[].class), any(int[].class), anyDouble(), eq(Combination.MEDIAN));
         doNothing().when(forest).extrapolateBasicSliding(any(RangeVector.class), anyInt(), anyInt(), any(float[].class),
-                any(int[].class), anyDouble());
+                any(int[].class), anyDouble(), eq(Combination.MEDIAN));
 
         ShingleBuilder shingleBuilder = new ShingleBuilder(1, 2, true);
         int horizon = 3;
 
         forest.extrapolateBasic(shingleBuilder, horizon);
         verify(forest, times(1)).extrapolateBasicCyclic(any(RangeVector.class), eq(horizon), eq(1), eq(0),
-                any(float[].class), any(int[].class), anyDouble());
+                any(float[].class), any(int[].class), anyDouble(), eq(Combination.MEDIAN));
 
         shingleBuilder = new ShingleBuilder(1, 2, false);
         forest.extrapolateBasic(shingleBuilder, horizon);
         verify(forest, times(1)).extrapolateBasicSliding(any(RangeVector.class), eq(horizon), eq(1), any(float[].class),
-                any(int[].class), anyDouble());
+                any(int[].class), anyDouble(), eq(Combination.MEDIAN));
     }
 
     @Test

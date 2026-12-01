@@ -35,6 +35,7 @@ import org.junit.jupiter.api.Test;
 import org.streamingalgorithms.randomcutforest.RandomCutForest;
 import org.streamingalgorithms.randomcutforest.config.ForestMode;
 import org.streamingalgorithms.randomcutforest.config.TransformMethod;
+import org.streamingalgorithms.randomcutforest.imputation.ImputeConfig;
 import org.streamingalgorithms.randomcutforest.parkservices.config.ScoringStrategy;
 import org.streamingalgorithms.randomcutforest.parkservices.returntypes.RCFComputeDescriptor;
 import org.streamingalgorithms.randomcutforest.parkservices.state.predictorcorrector.PredictorCorrectorMapper;
@@ -54,16 +55,16 @@ public class PredictorCorrectorTest {
                 .forestMode(ForestMode.STANDARD).shingleSize(shingleSize).anomalyRate(0.01).transformMethod(NORMALIZE)
                 .build();
         DiVector test = new DiVector(baseDimensions * shingleSize);
-        assert (forest.predictorCorrector.getExpectedPoint(test, 0, baseDimensions, null, null) == null);
+        assert (forest.predictorCorrector.getExpectedPoint(test, 0, baseDimensions, null, null, null) == null);
         assertThrows(IllegalArgumentException.class, () -> forest.predictorCorrector.setNumberOfAttributors(-1));
         forest.predictorCorrector.setNumberOfAttributors(baseDimensions);
         assertThrows(NullPointerException.class,
-                () -> forest.predictorCorrector.getExpectedPoint(test, 0, baseDimensions, null, null));
+                () -> forest.predictorCorrector.getExpectedPoint(test, 0, baseDimensions, null, null, null));
         double[] array = new double[20];
         Arrays.fill(array, 1.0);
         DiVector testTwo = new DiVector(array, array);
         assertThrows(NullPointerException.class,
-                () -> forest.predictorCorrector.getExpectedPoint(test, 0, baseDimensions, null, null));
+                () -> forest.predictorCorrector.getExpectedPoint(test, 0, baseDimensions, null, null, null));
     }
 
     @Test
@@ -165,7 +166,7 @@ public class PredictorCorrectorTest {
         double[] vector = new double[20];
         Arrays.fill(vector, 1.0);
         DiVector diVec = new DiVector(vector, vector);
-        assertNull(predictorCorrector.getExpectedPoint(diVec, 0, 20, null, null));
+        assertNull(predictorCorrector.getExpectedPoint(diVec, 0, 20, null, null, null));
         assertTrue(predictorCorrector.trigger(diVec, 1, 20, null, null, 1.0));
         assertTrue(predictorCorrector.trigger(diVec, 21, 20, null, null, 1.0));
         assertTrue(predictorCorrector.trigger(diVec, 21, 20, diVec, null, 1.0));
@@ -208,14 +209,14 @@ public class PredictorCorrectorTest {
         large.high[3] = 5;
         large.high[4] = 0.5;
         large.high[5] = 0.3;
-        predictorCorrector.getExpectedPoint(large, 3, 3, new float[6], forest);
+        predictorCorrector.getExpectedPoint(large, 3, 3, new float[6], forest, ImputeConfig.DEFAULT);
         assertArrayEquals(new int[] { 3 }, asked.get(0));
         // with a total below 1 both thresholds agree
         DiVector small = new DiVector(6);
         small.high[3] = 0.5;
         small.high[4] = 0.2;
         small.high[5] = 0.05;
-        predictorCorrector.getExpectedPoint(small, 3, 3, new float[6], forest);
+        predictorCorrector.getExpectedPoint(small, 3, 3, new float[6], forest, ImputeConfig.DEFAULT);
         assertArrayEquals(new int[] { 3, 4 }, asked.get(1));
     }
 
@@ -261,7 +262,7 @@ public class PredictorCorrectorTest {
         result.setShift(new double[baseDimension]);
         result.setDeviations(new double[2 * baseDimension]);
         // the last anomaly is far more than a shingle ago
-        predictorCorrector.detect(result, new RCFComputeDescriptor(null, 0L), forest);
+        predictorCorrector.detect(result, new RCFComputeDescriptor(null, 0L), forest, ImputeConfig.DEFAULT);
 
         assertTrue(result.getAnomalyGrade() > 0);
         // first the point itself, then the expected point (not the point again)

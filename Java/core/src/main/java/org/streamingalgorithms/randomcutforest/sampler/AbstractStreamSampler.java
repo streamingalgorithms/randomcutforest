@@ -125,6 +125,7 @@ public abstract class AbstractStreamSampler<P> implements IStreamSampler<P> {
         this.capacity = builder.capacity;
         this.initialAcceptFraction = builder.initialAcceptFraction;
         this.timeDecay = builder.timeDecay;
+        this.accumuluatedTimeDecay = builder.accumulatedTimeDecay;
         if (builder.random != null) {
             this.random = new ReplayableRandom(builder.random);
         } else {
@@ -236,6 +237,10 @@ public abstract class AbstractStreamSampler<P> implements IStreamSampler<P> {
         return initialAcceptFraction;
     }
 
+    public double getAccumulatedTimeDecay() {
+        return accumuluatedTimeDecay;
+    }
+
     public long getRandomSeed() {
         return random.randomSeed;
     }
@@ -268,6 +273,7 @@ public abstract class AbstractStreamSampler<P> implements IStreamSampler<P> {
 
         protected int capacity = DEFAULT_SAMPLE_SIZE;
         protected double timeDecay = 0;
+        protected double accumulatedTimeDecay;
         protected Random random = null;
         protected long randomSeed = new Random().nextLong();
         protected long maxSequenceIndex = 0;
@@ -301,6 +307,11 @@ public abstract class AbstractStreamSampler<P> implements IStreamSampler<P> {
 
         public T initialAcceptFraction(double initialAcceptFraction) {
             this.initialAcceptFraction = initialAcceptFraction;
+            return (T) this;
+        }
+
+        public T accumulatedTimeDecay(double accumulatedTimeDecay) {
+            this.accumulatedTimeDecay = accumulatedTimeDecay;
             return (T) this;
         }
 

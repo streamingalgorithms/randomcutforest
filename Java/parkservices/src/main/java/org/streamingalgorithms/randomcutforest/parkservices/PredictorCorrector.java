@@ -33,6 +33,7 @@ import java.util.Random;
 import org.streamingalgorithms.randomcutforest.RandomCutForest;
 import org.streamingalgorithms.randomcutforest.config.ForestMode;
 import org.streamingalgorithms.randomcutforest.config.TransformMethod;
+import org.streamingalgorithms.randomcutforest.imputation.ImputeConfig;
 import org.streamingalgorithms.randomcutforest.parkservices.config.CorrectionMode;
 import org.streamingalgorithms.randomcutforest.parkservices.config.ScoringStrategy;
 import org.streamingalgorithms.randomcutforest.parkservices.returntypes.RCFComputeDescriptor;
@@ -221,11 +222,13 @@ public class PredictorCorrector {
      * @param baseDimension the base dimension of the block
      * @param point         the point near which we wish to predict
      * @param forest        the resident RCF
+     * @param config        how the forest combines its trees' completions of the
+     *                      likely missing values
      * @return a vector that is most likely, conditioned on changing a few elements
      *         in the block at position
      */
     protected float[] getExpectedPoint(DiVector diVector, int position, int baseDimension, float[] point,
-            RandomCutForest forest) {
+            RandomCutForest forest, ImputeConfig config) {
         int[] likelyMissingIndices;
         if (baseDimension == 1) {
             likelyMissingIndices = new int[] { position };
@@ -271,7 +274,9 @@ public class PredictorCorrector {
         if (likelyMissingIndices.length > 0.5 * forest.getDimensions()) {
             return null;
         } else {
-            return forest.imputeMissingValues(point, likelyMissingIndices);
+            // the default through the call without one, as callers have always made it
+            return config.isMedian() ? forest.imputeMissingValues(point, likelyMissingIndices)
+                    : forest.imputeMissingValues(point, likelyMissingIndices, null, config);
         }
     }
 
@@ -734,10 +739,12 @@ public class PredictorCorrector {
      * @param lastSignificantDescriptor state of the computation for the last
      *                                  candidate anomaly
      * @param forest                    the resident RCF
+     * @param config                    how the forest combines its trees'
+     *                                  completions in the expected points
      * @return the anomaly descriptor result (which has plausibly mutated)
      */
     protected <P extends AnomalyDescriptor> P detect(P result, RCFComputeDescriptor lastSignificantDescriptor,
-            RandomCutForest forest) {
+            RandomCutForest forest, ImputeConfig config) {
         if (!result.isRCFPointPresent()) {
             lastDescriptor = result.copyOf(lastDescriptor);
             return result;
@@ -858,7 +865,7 @@ public class PredictorCorrector {
                     // use the additional new data for explanation
                     int tempStartPosition = point.length + (tempIndex - 1) * point.length / shingleSize;
                     float[] tempPoint = getExpectedPoint(attribution, tempStartPosition, point.length / shingleSize,
-                            correctedPoint, forest);
+                            correctedPoint, forest, config);
                     if (tempPoint != null) {
                         DiVector tempAttribution = getNewAttribution(choice, tempPoint, forest);
                         correctedScore = tempAttribution.getHighLowSum();
@@ -886,7 +893,7 @@ public class PredictorCorrector {
                 } else {
 
                     expectedPoint = getExpectedPoint(attribution, startPosition, point.length / shingleSize,
-                            correctedPoint, forest);
+                            correctedPoint, forest, config);
                     if (expectedPoint != null) {
                         if (difference < point.length) {
                             DiVector newAttribution = getNewAttribution(choice, expectedPoint, forest);

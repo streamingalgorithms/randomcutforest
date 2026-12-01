@@ -41,6 +41,7 @@ import java.util.List;
 import org.streamingalgorithms.randomcutforest.returntypes.ConditionalTreeSample;
 import org.streamingalgorithms.randomcutforest.returntypes.SampleSummary;
 import org.streamingalgorithms.randomcutforest.store.IPointStoreView;
+import org.streamingalgorithms.randomcutforest.summarization.EpsilonNet;
 import org.streamingalgorithms.randomcutforest.summarization.Summarizer;
 import org.streamingalgorithms.randomcutforest.util.Weighted;
 
@@ -150,6 +151,111 @@ public class ConditionalSampleSummarizer {
         return summarize(alist, true);
     }
 
+    // the centrality filter: how many of the samples, sorted by distance, are kept
+    private int central(List<ConditionalTreeSample> sorted, double totalWeight) {
+        int num = 0;
+        if (centrality > 0) {
+            double threshold = centrality * sorted.get(0).distance + 1e-6;
+            double currentWeight = 0;
+            int alwaysInclude = 0;
+            double remainderWeight = totalWeight;
+            while (sorted.get(alwaysInclude).distance == 0) {
+                remainderWeight -= sorted.get(alwaysInclude).weight;
+                ++alwaysInclude;
+                if (alwaysInclude == sorted.size()) {
+                    break;
+                }
+            }
+            for (int j = 1; j < sorted.size(); j++) {
+                if ((currentWeight < remainderWeight / 3 && currentWeight + sorted.get(j).weight >= remainderWeight / 3)
+                        || (currentWeight < remainderWeight / 2
+                                && currentWeight + sorted.get(j).weight >= remainderWeight / 2)) {
+                    threshold = centrality * sorted.get(j).distance;
+                }
+                currentWeight += sorted.get(j).weight;
+            }
+            threshold += (1 - centrality) * sorted.get(sorted.size() - 1).distance;
+            while (num < sorted.size() && sorted.get(num).distance <= threshold) {
+                ++num;
+            }
+        } else {
+            num = sorted.size();
+        }
+        return num;
+    }
+
+    /**
+     * The epsilon-net reading of the conditional field ({@link EpsilonNet}): the
+     * samples the centrality filter keeps, each a row over the summary's
+     * coordinates (the query's values, the missing ones from the sample's leaf),
+     * weighted by its weight and, with energy weights, also by exp(-energy / E), E
+     * the weighted median energy of the kept samples; the weighted mean of the
+     * net's heaviest cell. Each tree's sample counts on its own, with its own
+     * energy. The samples are read, not changed: call this before summarize, which
+     * merges duplicate samples in place.
+     *
+     * @param alist         the conditional field
+     * @param energyWeights whether the partition energy weighs the samples
+     * @return a row over the summary's coordinates, or null for no samples
+     */
+    public float[] heaviestCellMean(List<ConditionalTreeSample> alist, boolean energyWeights) {
+        if (alist.isEmpty()) {
+            return null;
+        }
+        ArrayList<ConditionalTreeSample> sorted = new ArrayList<>(alist);
+        sorted.sort((o1, o2) -> Double.compare(o1.distance, o2.distance));
+        double totalWeight = 0;
+        for (ConditionalTreeSample e : sorted) {
+            totalWeight += e.weight;
+        }
+        int num = central(sorted, totalWeight);
+        int[] outIdx = outputIndices();
+        float[][] rows = new float[num][];
+        double[] weights = new double[num];
+        for (int j = 0; j < num; j++) {
+            rows[j] = rowOf(sorted.get(j), outIdx);
+            weights[j] = sorted.get(j).weight;
+        }
+        if (energyWeights) {
+            double scale = medianEnergy(sorted, num);
+            if (scale > 0 && Double.isFinite(scale)) {
+                for (int j = 0; j < num; j++) {
+                    double energy = sorted.get(j).energy;
+                    if (!Double.isNaN(energy)) {
+                        weights[j] *= Math.exp(-energy / scale);
+                    }
+                }
+            }
+        }
+        return EpsilonNet.heaviestCellMean(rows, weights, num);
+    }
+
+    // the weighted median energy of the first num samples; NaN when none has one
+    private static double medianEnergy(List<ConditionalTreeSample> samples, int num) {
+        double[][] pairs = new double[num][];
+        int m = 0;
+        double total = 0;
+        for (int j = 0; j < num; j++) {
+            ConditionalTreeSample e = samples.get(j);
+            if (!Double.isNaN(e.energy)) {
+                pairs[m++] = new double[] { e.energy, e.weight };
+                total += e.weight;
+            }
+        }
+        if (m == 0) {
+            return Double.NaN;
+        }
+        Arrays.sort(pairs, 0, m, (a, b) -> Double.compare(a[0], b[0]));
+        double running = 0;
+        for (int j = 0; j < m; j++) {
+            running += pairs[j][1];
+            if (running >= total / 2) {
+                return pairs[j][0];
+            }
+        }
+        return pairs[m - 1][0];
+    }
+
     public SampleSummary summarize(List<ConditionalTreeSample> alist, boolean addTypical) {
         double totalWeight = alist.size();
         List<ConditionalTreeSample> newList = ConditionalTreeSample.dedup(alist);
@@ -180,35 +286,7 @@ public class ConditionalSampleSummarizer {
         }
 
         // ---- centrality filtering: distance/weight only, coordinates untouched ----
-        int num = 0;
-        if (centrality > 0) {
-            double threshold = centrality * newList.get(0).distance + 1e-6;
-            double currentWeight = 0;
-            int alwaysInclude = 0;
-            double remainderWeight = totalWeight;
-            while (newList.get(alwaysInclude).distance == 0) {
-                remainderWeight -= newList.get(alwaysInclude).weight;
-                ++alwaysInclude;
-                if (alwaysInclude == newList.size()) {
-                    break;
-                }
-            }
-            for (int j = 1; j < newList.size(); j++) {
-                if ((currentWeight < remainderWeight / 3
-                        && currentWeight + newList.get(j).weight >= remainderWeight / 3)
-                        || (currentWeight < remainderWeight / 2
-                                && currentWeight + newList.get(j).weight >= remainderWeight / 2)) {
-                    threshold = centrality * newList.get(j).distance;
-                }
-                currentWeight += newList.get(j).weight;
-            }
-            threshold += (1 - centrality) * newList.get(newList.size() - 1).distance;
-            while (num < newList.size() && newList.get(num).distance <= threshold) {
-                ++num;
-            }
-        } else {
-            num = newList.size();
-        }
+        int num = central(newList, totalWeight);
 
         // typical points still wrap in Weighted for Summarizer.summarize (clustering).
         // That Weighted stays until the deferred columnar PR; the rows are now built

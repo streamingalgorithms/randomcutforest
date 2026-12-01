@@ -42,6 +42,10 @@ public class NodeStore {
     protected final int capacity; // == numberOfLeaves - 1 (number of internal-node slots)
     protected final int numberOfLeaves; // == capacity + 1 (== the partial-tree placeholder value)
     protected final float[] cutValue;
+    // optional: the probability with which each internal node's cut dimension was
+    // chosen when the cut was made, given the box it was drawn in; null when not
+    // kept, NaN for a cut whose probability is not known
+    protected final float[] cutDimensionProbability;
 
     protected final Column left; // child ref: internal idx, leaf ref, or placeholder(=capacity)
     protected final Column right;
@@ -63,9 +67,19 @@ public class NodeStore {
      *                     but the slots range over leaf refs up to P + S - 1.
      */
     protected NodeStore(int capacity, int dimension, long leafRefBound, boolean storeParents) {
+        this(capacity, dimension, leafRefBound, storeParents, false);
+    }
+
+    /**
+     * As above; storeCutDimensionProbability keeps, for every internal node, the
+     * probability with which its cut dimension was chosen.
+     */
+    protected NodeStore(int capacity, int dimension, long leafRefBound, boolean storeParents,
+            boolean storeCutDimensionProbability) {
         this.capacity = capacity;
         this.numberOfLeaves = capacity + 1;
         this.cutValue = new float[capacity];
+        this.cutDimensionProbability = storeCutDimensionProbability ? nanArray(capacity) : null;
         this.left = Column.of(capacity, leafRefBound, false); // placeholder S-1 is IN range, no reserve
         this.right = Column.of(capacity, leafRefBound, false);
         this.cutDim = Column.of(capacity, dimension - 1, false);
@@ -78,12 +92,34 @@ public class NodeStore {
         return new NodeStore(capacity, dimension, leafRefBound, storeParents);
     }
 
+    public static NodeStore nodeStore(int capacity, int dimension, long leafRefBound, boolean storeParents,
+            boolean storeCutDimensionProbability) {
+        return new NodeStore(capacity, dimension, leafRefBound, storeParents, storeCutDimensionProbability);
+    }
+
+    private static float[] nanArray(int length) {
+        float[] a = new float[length];
+        java.util.Arrays.fill(a, Float.NaN);
+        return a;
+    }
+
     public static NodeStore from(int capacity, int root, int dimension, long leafRefBound, boolean storeParents,
             byte[] cutValuesData, int[] packedLeft, int[] packedRight, int[] packedCutDim, int size,
             boolean compressed) {
+        return from(capacity, root, dimension, leafRefBound, storeParents, cutValuesData, packedLeft, packedRight,
+                packedCutDim, size, compressed, null);
+    }
+
+    /**
+     * As above, with the probabilities of the cut dimensions packed as the cut
+     * values are (null when the state did not keep them).
+     */
+    public static NodeStore from(int capacity, int root, int dimension, long leafRefBound, boolean storeParents,
+            byte[] cutValuesData, int[] packedLeft, int[] packedRight, int[] packedCutDim, int size, boolean compressed,
+            byte[] cutDimensionProbabilityData) {
         checkArgument(size > 0, "use the regular constructor for size 0");
         return new NodeStore(capacity, root, dimension, leafRefBound, storeParents, cutValuesData, packedLeft,
-                packedRight, packedCutDim, size, compressed);
+                packedRight, packedCutDim, size, compressed, cutDimensionProbabilityData);
     }
 
     /**
@@ -100,11 +136,19 @@ public class NodeStore {
      * buildParents.
      */
     protected NodeStore(int capacity, int root, int dimension, long leafRefBound, boolean storeParents,
-            byte[] cutValuesData, int[] packedLeft, int[] packedRight, int[] packedCutDim, int size,
-            boolean compressed) {
+            byte[] cutValuesData, int[] packedLeft, int[] packedRight, int[] packedCutDim, int size, boolean compressed,
+            byte[] cutDimensionProbabilityData) {
         this.capacity = capacity;
         this.numberOfLeaves = capacity + 1;
         this.cutValue = unpackFloats(cutValuesData, capacity); // adopt, as the old Small/Large did
+        if (cutDimensionProbabilityData == null) {
+            this.cutDimensionProbability = null;
+        } else {
+            // the serialized nodes [0, size) in the order of the cut values; NaN beyond
+            float[] p = unpackFloats(cutDimensionProbabilityData, capacity);
+            java.util.Arrays.fill(p, Math.min(size, capacity), capacity, Float.NaN);
+            this.cutDimensionProbability = p;
+        }
 
         // ---- left / right: unpack + reflate in native primitive, then adopt ----
         // tier keyed on leafRefBound (== P + S - 1), the SAME bound construction uses.
@@ -246,6 +290,24 @@ public class NodeStore {
         return cutValue;
     }
 
+    /** True when the store keeps the probability of every cut's dimension. */
+    public boolean isCutDimensionProbabilityStored() {
+        return cutDimensionProbability != null;
+    }
+
+    /**
+     * The probability with which the cut dimension of internal node i was chosen,
+     * given the box the cut was drawn in; NaN when not kept or not known.
+     */
+    public double getCutDimensionProbability(int i) {
+        return (cutDimensionProbability == null) ? Double.NaN : cutDimensionProbability[i];
+    }
+
+    /** The kept probabilities, indexed by node (null when not kept). */
+    public float[] getCutDimensionProbabilities() {
+        return cutDimensionProbability;
+    }
+
     protected int convertToLeaf(int pointIndex) {
         return pointIndex + numberOfLeaves;
     }
@@ -295,10 +357,21 @@ public class NodeStore {
     // ---- record mutation ----
 
     protected void addRecord(int node, int l, int r, float cut, int cutD) {
+        addRecord(node, l, r, cut, cutD, Float.NaN);
+    }
+
+    /**
+     * As above, with the probability with which the cut dimension was chosen (kept
+     * only when the store keeps them).
+     */
+    protected void addRecord(int node, int l, int r, float cut, int cutD, float cutDimensionProbability) {
         left.set(node, l);
         right.set(node, r);
         cutValue[node] = cut;
         cutDim.set(node, cutD);
+        if (this.cutDimensionProbability != null) {
+            this.cutDimensionProbability[node] = cutDimensionProbability;
+        }
     }
 
     public void spliceEdge(int parent, int node, int newNode) {
@@ -383,11 +456,21 @@ public class NodeStore {
 
     public int addNode(int parentIndex, float[] point, long sequenceIndex, int pointIndex, int childIndex,
             int childMassIfLeaf, int cutDimension, float cut) {
+        return addNode(parentIndex, point, sequenceIndex, pointIndex, childIndex, childMassIfLeaf, cutDimension, cut,
+                Float.NaN);
+    }
+
+    /**
+     * As above, with the probability with which the cut dimension was chosen (kept
+     * only when the store keeps them).
+     */
+    public int addNode(int parentIndex, float[] point, long sequenceIndex, int pointIndex, int childIndex,
+            int childMassIfLeaf, int cutDimension, float cut, float cutDimensionProbability) {
         int index = freeNodeManager.takeIndex();
         if (leftOf(cut, cutDimension, point)) {
-            addRecord(index, pointIndex + capacity + 1, childIndex, cut, cutDimension);
+            addRecord(index, pointIndex + capacity + 1, childIndex, cut, cutDimension, cutDimensionProbability);
         } else {
-            addRecord(index, childIndex, pointIndex + capacity + 1, cut, cutDimension);
+            addRecord(index, childIndex, pointIndex + capacity + 1, cut, cutDimension, cutDimensionProbability);
         }
         setMassOfInternalNode(index, ((childMassIfLeaf > 0) ? childMassIfLeaf : getMass(childIndex)) + 1);
         setParentIndex(index, parentIndex);

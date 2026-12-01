@@ -48,4 +48,11 @@ public class NodeStoreState implements Serializable {
     private int[] leafMass;
     private int[] leafPointIndex;
 
+    // from 6.0, optional: the probability with which each internal node's cut
+    // dimension was chosen, packed as the cut values are (in the same breadth-first
+    // order); null when the node store does not keep them, empty for an empty tree
+    // that keeps them. Kept last, so that the fields before it are numbered as in
+    // 4.x states.
+    private byte[] cutDimensionProbabilityData;
+
 }

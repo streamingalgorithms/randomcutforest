@@ -75,17 +75,17 @@ public class InitialSegmentPreprocessor extends Preprocessor {
         // note that timestamp cannot be missing for updates
         boolean[][] missing = new boolean[initialValues.length][inputLength];
         for (int i = 0; i < initialValues.length; i++) {
-            Arrays.fill(missing[i], false);
-            int length = initialValues[i].length - inputLength;
-            for (int j = 0; j < length; j++) {
-                // duplicates are fine; but should not be encouraged
-                ++totalMissing;
-                missing[i][(int) round(initialValues[i][inputLength + j])] = true;
+            for (int j = inputLength; j < initialValues[i].length; j++) {
+                int coordinate = (int) round(initialValues[i][j]);
+                if (!missing[i][coordinate]) {
+                    missing[i][coordinate] = true;
+                    ++totalMissing;
+                }
             }
         }
 
         if (imputationMethod == ZERO || imputationMethod == FIXED_VALUES) {
-            for (int i = 0; i < initialValues.length - 1; i++) {
+            for (int i = 0; i < initialValues.length; i++) {
                 for (int j = 0; j < inputLength; j++) {
                     initialValues[i][j] = (!missing[i][j]) ? initialValues[i][j] : defaultFill[j];
                 }
@@ -112,12 +112,16 @@ public class InitialSegmentPreprocessor extends Preprocessor {
                         while (end < initialValues.length && missing[end][j]) {
                             ++end;
                         }
-                        if (end < initialValues.length && end > start + 1) {
-                            for (int y = start + 1; y < end; y++) { // linear interpolation
-                                double factor = (1.0 * initialTimeStamps[start] - initialTimeStamps[y])
-                                        / (initialTimeStamps[start] - initialTimeStamps[end]);
-                                initialValues[y][j] = factor * initialValues[start][j]
-                                        + (1 - factor) * initialValues[end][j];
+                        for (int y = start + 1; y < end; y++) {
+                            if (end == initialValues.length) {
+                                initialValues[y][j] = initialValues[start][j];
+                            } else {
+                                double gap = (double) initialTimeStamps[end] - initialTimeStamps[start];
+                                double fraction = (gap > 0)
+                                        ? ((double) initialTimeStamps[y] - initialTimeStamps[start]) / gap
+                                        : (double) (y - start) / (end - start);
+                                initialValues[y][j] = (1 - fraction) * initialValues[start][j]
+                                        + fraction * initialValues[end][j];
                             }
                         }
                         start = end;
@@ -142,7 +146,7 @@ public class InitialSegmentPreprocessor extends Preprocessor {
         for (int i = 0; i < initialValues.length; i++) {
             initialValues[i] = Arrays.copyOf(initialValues[i], inputLength);
         }
-        return 1.0 - (1.0 * totalMissing) / initialValues.length;
+        return 1.0 - totalMissing / ((double) initialValues.length * inputLength);
     }
 
     @Override

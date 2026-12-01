@@ -53,8 +53,11 @@ public class NodeStoreMapper implements IContextualStateMapper<NodeStore, NodeSt
 
         long leafRefBound = context.getPointStore().getCapacity() + capacity;
 
+        // null in states that do not keep the probabilities of the cut dimensions
+        // (every 4.x state)
+        byte[] probabilities = state.getCutDimensionProbabilityData();
         if (root == Null || root >= capacity) {
-            return nodeStore(capacity, context.getDimension(), leafRefBound, storeParent);
+            return nodeStore(capacity, context.getDimension(), leafRefBound, storeParent, probabilities != null);
         }
 
         // PASS-THROUGH: every encoded array is forwarded packed; the concrete node
@@ -64,7 +67,7 @@ public class NodeStoreMapper implements IContextualStateMapper<NodeStore, NodeSt
 
         return NodeStore.from(capacity, 0, context.getDimension(), leafRefBound, storeParent, state.getCutValueData(),
                 state.getLeftIndex(), state.getRightIndex(), state.getCutDimension(), state.getSize(),
-                state.isCompressed());
+                state.isCompressed(), probabilities);
     }
 
     @Override
@@ -93,6 +96,12 @@ public class NodeStoreMapper implements IContextualStateMapper<NodeStore, NodeSt
             state.setRightIndex(bitEncode(size, compress, m -> (model.getRightIndex(nodeMap[m]) < capacity) ? 1 : 0));
             state.setCutDimension(moveAndPack(nodeMap, size, compress, model::getCutDimension));
             state.setCutValueData(moveAndPack(nodeMap, cutValues, size));
+        }
+        if (model.isCutDimensionProbabilityStored()) {
+            // an optional field 4.x states do not have; the version marks it
+            state.setVersion(Version.V6_0);
+            state.setCutDimensionProbabilityData(
+                    check ? moveAndPack(nodeMap, model.getCutDimensionProbabilities(), size) : new byte[0]);
         }
         return state;
     }

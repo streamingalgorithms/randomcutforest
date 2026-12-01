@@ -60,8 +60,9 @@ public class CompactSamplerMapper implements IStateMapper<CompactSampler, Compac
         }
 
         return new CompactSampler.Builder<>().capacity(state.getCapacity()).timeDecay(state.getTimeDecay())
-                .randomSeed(state.getRandomSeed()).storeSequenceIndexesEnabled(state.isStoreSequenceIndicesEnabled())
-                .weight(weight).pointIndex(pointIndex).sequenceIndex(sequenceIndex).validateHeap(validateHeapEnabled)
+                .accumulatedTimeDecay(state.getAccumulatedTimeDecay()).randomSeed(state.getRandomSeed())
+                .storeSequenceIndexesEnabled(state.isStoreSequenceIndicesEnabled()).weight(weight)
+                .pointIndex(pointIndex).sequenceIndex(sequenceIndex).validateHeap(validateHeapEnabled)
                 .initialAcceptFraction(state.getInitialAcceptFraction())
                 .mostRecentTimeDecayUpdate(state.getSequenceIndexOfMostRecentTimeDecayUpdate())
                 .maxSequenceIndex(state.getMaxSequenceIndex()).size(state.getSize()).build();
@@ -74,6 +75,7 @@ public class CompactSamplerMapper implements IStateMapper<CompactSampler, Compac
         state.setCompressed(compressionEnabled);
         state.setCapacity(model.getCapacity());
         state.setTimeDecay(model.getTimeDecay());
+        state.setAccumulatedTimeDecay(model.getAccumulatedTimeDecay());
         state.setSequenceIndexOfMostRecentTimeDecayUpdate(model.getMostRecentTimeDecayUpdate());
         state.setMaxSequenceIndex(model.getMaxSequenceIndex());
         state.setInitialAcceptFraction(model.getInitialAcceptFraction());

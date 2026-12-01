@@ -14,10 +14,10 @@
  */
 package org.streamingalgorithms.randomcutforest.sampler;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -138,9 +138,20 @@ public class CompactSamplerTest {
         }
         sampler.setMaxSequenceIndex(10L);
         sampler.setTimeDecay(lambda * 2);
-        assertNotEquals(sampler.accumuluatedTimeDecay, 0);
-        sampler.getWeightedSample();
-        assertEquals(sampler.accumuluatedTimeDecay, 0);
+        double offset = sampler.getAccumulatedTimeDecay();
+        assertEquals(1.0, offset);
+        float[] rawWeights = sampler.getWeightArray().clone();
+        int[] rawIndices = sampler.getPointIndexArray().clone();
+        List<Weighted<Integer>> sample = sampler.getWeightedSample();
+
+        assertEquals(offset, sampler.getAccumulatedTimeDecay());
+        assertArrayEquals(rawWeights, sampler.getWeightArray());
+        assertArrayEquals(rawIndices, sampler.getPointIndexArray());
+        assertEquals(3, sample.size());
+        for (int i = 0; i < sample.size(); i++) {
+            assertEquals((float) (rawWeights[i] + offset), sample.get(i).getWeight());
+            assertEquals(rawIndices[i], sample.get(i).getValue().intValue());
+        }
     }
 
     @Test

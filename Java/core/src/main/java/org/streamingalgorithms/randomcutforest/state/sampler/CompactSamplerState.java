@@ -84,4 +84,11 @@ public class CompactSamplerState implements Serializable {
      * saving the random state, if desired
      */
     private long randomSeed;
+    /**
+     * Offset shared by the stored weights after a change of time decay; 0 in states
+     * written before it existed. Kept last: byte formats such as protostuff number
+     * the fields in declaration order, so a field added anywhere else would
+     * renumber the fields after it and older states would no longer read.
+     */
+    private double accumulatedTimeDecay;
 }

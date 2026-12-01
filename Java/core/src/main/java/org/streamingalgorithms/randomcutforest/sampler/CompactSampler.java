@@ -305,26 +305,11 @@ public class CompactSampler extends AbstractStreamSampler<Integer> {
     }
 
     private Stream<Weighted<Integer>> streamSample() {
-        reset_weights();
+        double offset = accumuluatedTimeDecay;
         return IntStream.range(0, size).mapToObj(i -> {
             long index = sequenceIndex != null ? sequenceIndex[i] : SEQUENCE_INDEX_NA;
-            return new Weighted<>(pointIndex[i], weight[i], index);
+            return new Weighted<>(pointIndex[i], (float) (weight[i] + offset), index);
         });
-    }
-
-    /**
-     * removes the adjustments to weight in accumulated timeDecay and resets the
-     * updates to timeDecay
-     */
-    private void reset_weights() {
-        if (accumuluatedTimeDecay == 0)
-            return;
-        // now the weight computation of every element would not see this subtraction
-        // which implies that every existing element should see the offset as addition
-        for (int i = 0; i < size; i++) {
-            weight[i] += accumuluatedTimeDecay;
-        }
-        accumuluatedTimeDecay = 0;
     }
 
     /**
@@ -378,7 +363,6 @@ public class CompactSampler extends AbstractStreamSampler<Integer> {
     // saved-tree path: topology exists, replay restores it via partial-tree add (no
     // boxing)
     public void replayInto(RandomCutTree tree, UpdateHelper helper) {
-        reset_weights(); // keep whatever getSample's contract needs
         for (int i = 0; i < size; i++) {
             long seq = (sequenceIndex != null) ? sequenceIndex[i] : SEQUENCE_INDEX_NA;
             tree.addPointToPartialTree(pointIndex[i], seq, helper);
@@ -390,7 +374,6 @@ public class CompactSampler extends AbstractStreamSampler<Integer> {
     // The weight isn't read; addPoint takes (index, seq).
     public void rebuildInto(RandomCutTree tree, int[] indexList, int[] outputList, double[] attributionScratch,
             UpdateHelper helper) {
-        reset_weights();
         if (indexList.length < size && size > 0) {
             indexList = new int[size];
             outputList = new int[size];

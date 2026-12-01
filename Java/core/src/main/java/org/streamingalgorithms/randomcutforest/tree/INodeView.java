@@ -27,6 +27,23 @@ public interface INodeView {
 
     IBoundingBoxView getBoundingBox();
 
+    /**
+     * The range sum of this node's box. A tree that caches its boxes gives it
+     * without materializing the box; by default the box is materialized.
+     */
+    default double getRangeSum() {
+        return getBoundingBox().getRangeSum();
+    }
+
+    /**
+     * True when {@link #getRangeSum()} and {@link #getBoundingBox()} read the
+     * tree's box cache, or rebuild a box on demand, rather than a box grown along
+     * the walk: then both remain right above the end of a converged walk.
+     */
+    default boolean isRangeSumCached() {
+        return false;
+    }
+
     IBoundingBoxView getSiblingBoundingBox(float[] point);
 
     // current sibling

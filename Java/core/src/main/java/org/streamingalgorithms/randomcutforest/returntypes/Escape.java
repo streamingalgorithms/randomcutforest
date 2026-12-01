@@ -55,6 +55,20 @@ public final class Escape {
     private final double[] faceExit, cutGap;
     private double[] row; // null until a reference row is added
     private int rowTrees;
+    // the extra readings (EscapeVisitor.Extras), each null or zero until added:
+    // ALOFT's box, per axis its width without and with the query, per face the log
+    // ratio on the face the query lies beyond and the gap there, and the trees
+    // whose
+    // box is flat on an axis the query leaves
+    private double[] aloftWithout, aloftWith, faceTerm, faceGap;
+    private int aloftTrees, aloftInfinite;
+    // the mass scale: the range with the query of the first box holding the mass
+    private double massScale;
+    private int scaleTrees;
+    // each tree's diffusion path: per tree [levels, then per level: weight, faces,
+    // then (face, gap) pairs], and per tree the room beyond the query on each face
+    private double[] paths, rooms;
+    private int pathLength, pathTrees;
 
     public Escape(int dimensions) {
         checkArgument(dimensions > 0, "dimensions must be greater than 0");
@@ -72,6 +86,87 @@ public final class Escape {
         if (row != null) {
             Arrays.fill(row, 0.0);
         }
+        for (double[] a : new double[][] { aloftWithout, aloftWith, faceTerm, faceGap }) {
+            if (a != null) {
+                Arrays.fill(a, 0.0);
+            }
+        }
+        aloftTrees = aloftInfinite = scaleTrees = pathLength = pathTrees = 0;
+        massScale = 0.0;
+    }
+
+    /**
+     * One tree's ALOFT box: per axis its width without and with the query, per face
+     * the log ratio of the two widths on the face the query lies beyond (0
+     * elsewhere) and the query's gap there, and whether the box is flat on an axis
+     * the query leaves.
+     */
+    public void addAloft(double[] without, double[] with, double[] faceTerm, double[] faceGap, boolean infinite) {
+        if (aloftWithout == null) {
+            aloftWithout = new double[dimensions];
+            aloftWith = new double[dimensions];
+            this.faceTerm = new double[2 * dimensions];
+            this.faceGap = new double[2 * dimensions];
+        }
+        for (int j = 0; j < dimensions; j++) {
+            aloftWithout[j] += without[j];
+            aloftWith[j] += with[j];
+        }
+        for (int f = 0; f < 2 * dimensions; f++) {
+            this.faceTerm[f] += faceTerm[f];
+            this.faceGap[f] += faceGap[f];
+        }
+        aloftTrees++;
+        if (infinite) {
+            aloftInfinite++;
+        }
+    }
+
+    /** One tree's mass scale. */
+    public void addMassScale(double range) {
+        massScale += range;
+        scaleTrees++;
+    }
+
+    /**
+     * One tree's diffusion path: the weight of each separating level, its face gaps
+     * (levels by 2 * dimensions, level-major; only positive gaps are kept), and the
+     * room beyond the query on each face of the root box.
+     */
+    public void addPath(double[] weight, double[] gaps, int levels, double[] room) {
+        int faces = 2 * dimensions;
+        int need = 1;
+        for (int l = 0; l < levels; l++) {
+            need += 2;
+            for (int f = 0; f < faces; f++) {
+                if (gaps[l * faces + f] > 0) {
+                    need += 2;
+                }
+            }
+        }
+        if (paths == null || pathLength + need > paths.length) {
+            paths = Arrays.copyOf((paths == null) ? new double[0] : paths, Math.max(2 * (pathLength + need), 64));
+        }
+        if (rooms == null || (pathTrees + 1) * faces > rooms.length) {
+            rooms = Arrays.copyOf((rooms == null) ? new double[0] : rooms,
+                    Math.max(2 * (pathTrees + 1) * faces, faces));
+        }
+        paths[pathLength++] = levels;
+        for (int l = 0; l < levels; l++) {
+            paths[pathLength++] = weight[l];
+            int at = pathLength++, count = 0;
+            for (int f = 0; f < faces; f++) {
+                double g = gaps[l * faces + f];
+                if (g > 0) {
+                    paths[pathLength++] = f;
+                    paths[pathLength++] = g;
+                    count++;
+                }
+            }
+            paths[at] = count;
+        }
+        System.arraycopy(room, 0, rooms, pathTrees * faces, faces);
+        pathTrees++;
     }
 
     /** One tree's reading; the face arrays are read from their start. */
@@ -111,6 +206,41 @@ public final class Escape {
             cutGap[f] += other.cutGap[f];
         }
         trees += other.trees;
+        if (other.aloftTrees > 0) {
+            if (aloftWithout == null) {
+                aloftWithout = new double[dimensions];
+                aloftWith = new double[dimensions];
+                faceTerm = new double[2 * dimensions];
+                faceGap = new double[2 * dimensions];
+            }
+            for (int j = 0; j < dimensions; j++) {
+                aloftWithout[j] += other.aloftWithout[j];
+                aloftWith[j] += other.aloftWith[j];
+            }
+            for (int f = 0; f < 2 * dimensions; f++) {
+                faceTerm[f] += other.faceTerm[f];
+                faceGap[f] += other.faceGap[f];
+            }
+            aloftTrees += other.aloftTrees;
+            aloftInfinite += other.aloftInfinite;
+        }
+        massScale += other.massScale;
+        scaleTrees += other.scaleTrees;
+        if (other.pathTrees > 0) {
+            int faces = 2 * dimensions;
+            if (paths == null || pathLength + other.pathLength > paths.length) {
+                paths = Arrays.copyOf((paths == null) ? new double[0] : paths,
+                        Math.max(2 * (pathLength + other.pathLength), 64));
+            }
+            System.arraycopy(other.paths, 0, paths, pathLength, other.pathLength);
+            pathLength += other.pathLength;
+            if (rooms == null || (pathTrees + other.pathTrees) * faces > rooms.length) {
+                rooms = Arrays.copyOf((rooms == null) ? new double[0] : rooms,
+                        2 * (pathTrees + other.pathTrees) * faces);
+            }
+            System.arraycopy(other.rooms, 0, rooms, pathTrees * faces, other.pathTrees * faces);
+            pathTrees += other.pathTrees;
+        }
         if (other.row != null && other.rowTrees > 0) {
             if (row == null || row.length != other.row.length) {
                 row = new double[other.row.length];
@@ -207,5 +337,142 @@ public final class Escape {
     /** Column c of the reference row, without the copy. */
     public double getRow(int column) {
         return row[column] / rowTrees;
+    }
+
+    /** True when the trees read ALOFT's box. */
+    public boolean hasAloft() {
+        return aloftTrees > 0;
+    }
+
+    /**
+     * The width of ALOFT's box on axis j without the query, averaged over trees.
+     */
+    public double getAloftWidthWithout(int axis) {
+        return (aloftTrees > 0) ? aloftWithout[axis] / aloftTrees : 0.0;
+    }
+
+    /** The width of ALOFT's box on axis j with the query, averaged over trees. */
+    public double getAloftWidthWith(int axis) {
+        return (aloftTrees > 0) ? aloftWith[axis] / aloftTrees : 0.0;
+    }
+
+    /**
+     * ALOFT: the mean over the axes of the log ratio of the box's widths with and
+     * without the query, each averaged over the trees first; an axis with no width
+     * either way adds nothing, and one with no width without the query and some
+     * with it makes the reading infinite.
+     */
+    public double getAloft() {
+        if (aloftTrees == 0) {
+            return 0.0;
+        }
+        double sum = 0;
+        for (int j = 0; j < dimensions; j++) {
+            double e = aloftWithout[j], a = aloftWith[j];
+            if (a > 0) {
+                if (!(e > 0)) {
+                    return Double.POSITIVE_INFINITY;
+                }
+                sum += Math.log(a / e);
+            }
+        }
+        return sum / dimensions;
+    }
+
+    /**
+     * The log ratio of the widths of ALOFT's box on the face the query lies beyond,
+     * averaged over the trees (0 where it lies inside); their sum is the mean
+     * per-tree divergence between the uniform laws on the box without and with the
+     * query, over the trees whose box is not flat where the query leaves it.
+     */
+    public double getFaceTerm(int face) {
+        return (aloftTrees > 0) ? faceTerm[face] / aloftTrees : 0.0;
+    }
+
+    /** The query's gap beyond face f of ALOFT's box, averaged over the trees. */
+    public double getFaceGap(int face) {
+        return (aloftTrees > 0) ? faceGap[face] / aloftTrees : 0.0;
+    }
+
+    /**
+     * The share of the trees whose ALOFT box is flat on an axis the query leaves.
+     */
+    public double getAloftInfiniteShare() {
+        return (aloftTrees > 0) ? (double) aloftInfinite / aloftTrees : 0.0;
+    }
+
+    /** True when the trees read the mass scale. */
+    public boolean hasMassScale() {
+        return scaleTrees > 0;
+    }
+
+    /**
+     * The range with the query of the first box on its path, from the leaf up,
+     * holding the declared mass (the root's when none does), averaged over the
+     * trees.
+     */
+    public double getMassScale() {
+        return (scaleTrees > 0) ? massScale / scaleTrees : 0.0;
+    }
+
+    /** True when the trees kept their diffusion paths. */
+    public boolean hasPaths() {
+        return pathTrees > 0;
+    }
+
+    /**
+     * The gauged diffusion with these steps per face, averaged over the trees: at
+     * each separating level the faces with a gap race, each at the rate step^2 / (g
+     * room) at which a walk of that step leaves the segment between the data box's
+     * face (g) and the root box's face beyond the query (room); the face that
+     * leaves first decides, and the query escapes there with probability g / (g +
+     * room). A face whose room is zero is left at once.
+     */
+    public double getDiffusion(double[] steps) {
+        checkArgument(steps.length == 2 * dimensions, "one step per face");
+        if (pathTrees == 0) {
+            return 0.0;
+        }
+        int faces = 2 * dimensions, at = 0;
+        double total = 0;
+        for (int t = 0; t < pathTrees; t++) {
+            int levels = (int) paths[at++];
+            for (int l = 0; l < levels; l++) {
+                double weight = paths[at++];
+                int count = (int) paths[at++];
+                double rate = 0, weighted = 0;
+                boolean atOnce = false;
+                for (int i = 0; i < count; i++) {
+                    int f = (int) paths[at + 2 * i];
+                    double g = paths[at + 2 * i + 1], rho = rooms[t * faces + f];
+                    if (atOnce) {
+                        continue;
+                    }
+                    if (rho <= 0) {
+                        atOnce = true;
+                        continue;
+                    }
+                    double lambda = steps[f] * steps[f] / (g * rho);
+                    rate += lambda;
+                    weighted += lambda * g / (g + rho);
+                }
+                at += 2 * count;
+                double escape = atOnce ? 1.0 : (rate > 0) ? weighted / rate : 0.0;
+                total += weight * escape;
+            }
+        }
+        return total / pathTrees;
+    }
+
+    /**
+     * The gauged diffusion with the forest's own steps: per face the gap of the
+     * query's cut box averaged over the trees.
+     */
+    public double getGaugedDiffusion() {
+        double[] steps = new double[2 * dimensions];
+        for (int f = 0; f < steps.length; f++) {
+            steps[f] = getCutGap(f);
+        }
+        return getDiffusion(steps);
     }
 }

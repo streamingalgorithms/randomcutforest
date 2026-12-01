@@ -113,7 +113,7 @@ public class RandomCutTree implements ITree<Integer, float[]> {
         dimension = (builder.dimension != 0) ? builder.dimension : pointStoreView.getDimensions();
         nodeStore = (builder.nodeStore != null) ? builder.nodeStore
                 : NodeStore.nodeStore(numberOfLeaves - 1, dimension, pointStoreView.getCapacity() + numberOfLeaves - 1L,
-                        builder.storeParent);
+                        builder.storeParent, builder.storeCutDimensionProbability);
 
         this.boundingBoxCacheFraction = builder.boundingBoxCacheFraction;
         this.storeSequenceIndexesEnabled = builder.storeSequenceIndexesEnabled;
@@ -257,7 +257,8 @@ public class RandomCutTree implements ITree<Integer, float[]> {
                     cutValue = Math.nextAfter((float) maxValue, minValue);
                 }
 
-                output.set(i, cutValue);
+                // the dimension was chosen with probability gap / range
+                output.set(i, cutValue, gap / range);
                 return;
             }
             breakPoint -= gap;
@@ -368,6 +369,7 @@ public class RandomCutTree implements ITree<Integer, float[]> {
 
         int savedIdx = leafIdx, savedDim = Integer.MAX_VALUE;
         float savedCutValue = 0f;
+        float savedProbability = Float.NaN;
 
         long cursor = randomSeed;
         if (testRandom == null) {
@@ -389,6 +391,7 @@ public class RandomCutTree implements ITree<Integer, float[]> {
                     || (point[dim] > value && value >= helper.boxScratch.getMaxValue(dim))) {
                 savedCutValue = value;
                 savedDim = dim;
+                savedProbability = (float) helper.cutScratch.getDimensionProbability();
                 savedIdx = i;
                 helper.updateBox.copyFrom(helper.boxScratch);
                 // discard prior (lower in the tree) update
@@ -404,7 +407,7 @@ public class RandomCutTree implements ITree<Integer, float[]> {
         int savedParent = (savedIdx == 0) ? Null : helper.nodeScratch[savedIdx - 1];
         int childMassIfLeaf = isLeaf(savedNode) ? getLeafMass(savedNode) : 0;
         int mergedNode = nodeStore.addNode(savedParent, point, sequenceIndex, pointIndex, savedNode, childMassIfLeaf,
-                savedDim, savedCutValue);
+                savedDim, savedCutValue, savedProbability);
         addLeaf(pointIndex, sequenceIndex);
         int idx = translate(mergedNode);
         if (idx != Integer.MAX_VALUE) {
@@ -494,6 +497,7 @@ public class RandomCutTree implements ITree<Integer, float[]> {
 
         float cutValue = (float) helper.cutScratch.getValue();
         int cutDimension = helper.cutScratch.getDimension();
+        float cutProbability = (float) helper.cutScratch.getDimensionProbability();
 
         // stable in-place partition of [start, end):
         // lefts compacted into [start, mid); rights buffered in order, then written
@@ -524,8 +528,115 @@ public class RandomCutTree implements ITree<Integer, float[]> {
         int rightIndex = makeTreeInt(chosen, output, mid, end, pointList, firstFree + leftCount, vecBuild, ring,
                 attributionScratch, helper);
         nodeStore.addRecord(firstFree, min(leftIndex, numberOfLeaves - 1), min(rightIndex, numberOfLeaves - 1),
-                cutValue, cutDimension);
+                cutValue, cutDimension, cutProbability);
         return firstFree;
+    }
+
+    // ------------------------------------------------------------------
+    // a set read across the tree, by the recursion of makeTree
+    // ------------------------------------------------------------------
+
+    /**
+     * Reads the tree, and a set of objects across it, by the recursion of makeTree,
+     * into a {@link SetVisitor.Reading}. On the way down objects[0, size) is
+     * partitioned in place and stably at every node by the visitor's side of its
+     * cut, the left objects first, so the objects that reach a slot are contiguous,
+     * those of a leaf in their order; on the way up every slot's box is the union
+     * of its children's, a leaf's its point, and the visitor accepts the slot.
+     * Every node is read, whether or not an object reaches it. With no visitor, the
+     * tree alone is read. Single threaded, as every read of the tree.
+     *
+     * @param objects the caller's objects, permuted in place
+     * @param size    the size of the set, objects[0, size); 0 without a visitor
+     * @param visitor the sides and the values; may be null when size is 0
+     * @param into    the reading to fill, reused; null for a new one
+     * @return the reading
+     */
+    public SetVisitor.Reading readSet(int[] objects, int size, SetVisitor visitor, SetVisitor.Reading into) {
+        checkArgument(size >= 0, "incorrect size");
+        checkArgument(size == 0 || (visitor != null && objects != null && objects.length >= size),
+                "a set needs its objects and a visitor");
+        SetVisitor.Reading reading = (into != null) ? into : new SetVisitor.Reading();
+        int width = (visitor == null) ? 0 : visitor.width();
+        checkArgument(width >= 0, "incorrect width");
+        int slots = 2 * numberOfLeaves + 1;
+        reading.ensureSlots(slots, dimension);
+        reading.ensureSet(slots, size, width);
+        reading.objects = objects;
+        if (root != Null) {
+            float[] point = new float[pointStoreView.getDimensions()];
+            readSlot(root, -1, 0, size, objects, visitor, reading, point);
+        }
+        return reading;
+    }
+
+    private int readSlot(int node, int parent, int from, int to, int[] objects, SetVisitor visitor,
+            SetVisitor.Reading r, float[] point) {
+        int s = r.count++;
+        int d = r.dimension, w = r.width;
+        r.node[s] = node;
+        r.parent[s] = parent;
+        r.start[s] = from;
+        r.end[s] = to;
+        if (isLeaf(node)) {
+            int index = getPointIndex(node);
+            r.left[s] = r.right[s] = -1;
+            r.pointIndex[s] = index;
+            r.mass[s] = getLeafMass(node);
+            r.cutDimension[s] = -1;
+            r.cutValue[s] = Float.NaN;
+            pointStoreView.getNumericVectorInto(index, point);
+            float[] p = projectToTree(point);
+            System.arraycopy(p, 0, r.lower, s * d, d);
+            System.arraycopy(p, 0, r.upper, s * d, d);
+            r.range[s] = 0;
+            visit(visitor, r, s, w);
+            return s;
+        }
+        int dimension = nodeStore.getCutDimension(node);
+        float cut = (float) nodeStore.getCutValue(node);
+        r.cutDimension[s] = dimension;
+        r.cutValue[s] = cut;
+        // stable in-place partition of [from, to): lefts compacted into [from, mid);
+        // rights buffered in order, then written into [mid, to), before going down
+        int write = from;
+        if (to > from) {
+            int k = 0;
+            for (int j = from; j < to; j++) {
+                int v = objects[j];
+                if (visitor.goesLeft(v, dimension, cut)) {
+                    objects[write++] = v;
+                } else {
+                    r.scratch[k++] = v;
+                }
+            }
+            System.arraycopy(r.scratch, 0, objects, write, k);
+        }
+        int a = readSlot(nodeStore.getLeftIndex(node), s, from, write, objects, visitor, r, point);
+        int b = readSlot(nodeStore.getRightIndex(node), s, write, to, objects, visitor, r, point);
+        r.left[s] = a;
+        r.right[s] = b;
+        r.pointIndex[s] = -1;
+        r.mass[s] = nodeStore.getMass(node);
+        double sum = 0;
+        for (int j = 0; j < d; j++) {
+            float lo = Math.min(r.lower[a * d + j], r.lower[b * d + j]);
+            float hi = Math.max(r.upper[a * d + j], r.upper[b * d + j]);
+            r.lower[s * d + j] = lo;
+            r.upper[s * d + j] = hi;
+            sum += (double) hi - lo;
+        }
+        r.range[s] = sum;
+        visit(visitor, r, s, w);
+        return s;
+    }
+
+    private static void visit(SetVisitor visitor, SetVisitor.Reading r, int s, int w) {
+        if (visitor != null) {
+            Arrays.fill(r.values, s * w, s * w + w, 0.0);
+            r.showSlot(s);
+            visitor.accept(r, r.values, s * w);
+        }
     }
 
     private void manageAncestorsAdd(int count, int[] nodeScratch, float[] point, boolean boxesUnchanged) {
@@ -741,6 +852,22 @@ public class RandomCutTree implements ITree<Integer, float[]> {
         // checkArgument(isInternal(index), () -> "incorrect call to get cut value " +
         // index);
         return nodeStore.getCutValue(index);
+    }
+
+    /**
+     * The probability with which the cut dimension of an internal node was chosen
+     * when its cut was made, given the box the cut was drawn in (see
+     * {@link Cut#getDimensionProbability()}); NaN when the tree does not keep them,
+     * or for a cut whose probability is not known (one restored from a state that
+     * did not keep them, or one made in a degenerate box).
+     */
+    public double getCutDimensionProbability(int index) {
+        return nodeStore.getCutDimensionProbability(index);
+    }
+
+    /** True when the tree keeps the probability of every cut's dimension. */
+    public boolean isCutDimensionProbabilityStored() {
+        return nodeStore.isCutDimensionProbabilityStored();
     }
 
     ///// mass assignments; separating leafs and internal nodes
@@ -1015,6 +1142,22 @@ public class RandomCutTree implements ITree<Integer, float[]> {
 
     void fillArrayBox(int index, ArrayBox aBox) {
         aBox.rangeSum = fillInto(aBox.values, aBox.offset, index, pointStoreView);
+    }
+
+    /**
+     * The range sum of a node's box: from the cache when the node's slot is warm,
+     * otherwise as {@link #fillArrayBox} gives it, into the scratch box.
+     */
+    double getRangeSum(int index, ArrayBox scratch) {
+        if (isLeaf(index)) {
+            return 0.0;
+        }
+        int idx = translate(index);
+        if (idx != Integer.MAX_VALUE && rangeSumData[idx] != 0.0) {
+            return rangeSumData[idx];
+        }
+        fillArrayBox(index, scratch);
+        return scratch.rangeSum;
     }
 
     void growArrayBox(ArrayBox aBox, IPointStoreView<float[]> psv, int sibling) {
@@ -1404,6 +1547,7 @@ public class RandomCutTree implements ITree<Integer, float[]> {
         protected NodeStore nodeStore;
         protected int root = Null;
         protected boolean storeParent = DEFAULT_STORE_PARENT;
+        protected boolean storeCutDimensionProbability = false;
 
         public T capacity(int capacity) {
             this.capacity = capacity;
@@ -1452,6 +1596,17 @@ public class RandomCutTree implements ITree<Integer, float[]> {
 
         public T storeParent(boolean storeParent) {
             this.storeParent = storeParent;
+            return (T) this;
+        }
+
+        /**
+         * True to keep, for every internal node, the probability with which its cut
+         * dimension was chosen when the cut was made (false by default). Keeping it
+         * changes no random draw, no cut and no score; it costs one float per internal
+         * node. Ignored when a node store is given.
+         */
+        public T storeCutDimensionProbability(boolean storeCutDimensionProbability) {
+            this.storeCutDimensionProbability = storeCutDimensionProbability;
             return (T) this;
         }
 

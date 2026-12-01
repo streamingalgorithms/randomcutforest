@@ -14,6 +14,7 @@
  */
 package org.streamingalgorithms.randomcutforest.interpolation;
 
+import static org.streamingalgorithms.randomcutforest.CommonUtils.checkArgument;
 import static org.streamingalgorithms.randomcutforest.CommonUtils.checkNotNull;
 
 import java.util.Arrays;
@@ -23,6 +24,7 @@ import org.streamingalgorithms.randomcutforest.IVisitorFactory;
 import org.streamingalgorithms.randomcutforest.Visitor;
 import org.streamingalgorithms.randomcutforest.returntypes.Escape;
 import org.streamingalgorithms.randomcutforest.returntypes.LocalGeometryConfig;
+import org.streamingalgorithms.randomcutforest.tree.ContextTree;
 import org.streamingalgorithms.randomcutforest.tree.ITree;
 
 /**
@@ -42,8 +44,39 @@ import org.streamingalgorithms.randomcutforest.tree.ITree;
  * Reusable, foldable and reusable across queries: one visitor adds each tree
  * into its reading as it is walked, so a forest, or a batch of points, costs
  * one reading per point.
+ *
+ * <p>
+ * The walk keeps the ranges, with the query, of the boxes at the passage and
+ * stop levels and at the root, so that a reader can set a scale from the
+ * query's own neighborhood. The scale of the affinity is that of the sums
+ * unless the visitor is given its own.
  */
 public class EscapeVisitor extends SeparationVisitor<Escape> {
+
+    /**
+     * Readings beyond the defaults, each off unless asked for: ALOFT's box, at the
+     * first box holding aloftMass (when positive) or at the passage box; the mass
+     * scale, the range with the query of the first box holding scaleMass (when
+     * positive); and each tree's diffusion path, kept for the gauged diffusion.
+     */
+    public static final class Extras {
+        public static final Extras NONE = new Extras(0, false, 0, false);
+
+        final double aloftMass, scaleMass;
+        final boolean aloftAtPassage, paths;
+
+        public Extras(double aloftMass, boolean aloftAtPassage, double scaleMass, boolean paths) {
+            checkArgument(!(aloftMass < 0) && !(scaleMass < 0), "masses cannot be negative");
+            this.aloftMass = aloftMass;
+            this.aloftAtPassage = aloftAtPassage;
+            this.scaleMass = scaleMass;
+            this.paths = paths;
+        }
+
+        boolean aloft() {
+            return aloftAtPassage || aloftMass > 0;
+        }
+    }
 
     private final LocalGeometryConfig config;
     private final ReferenceSums sums; // null: no reference set
@@ -54,28 +87,114 @@ public class EscapeVisitor extends SeparationVisitor<Escape> {
     private boolean read;
     // the walk down the reference sums of this tree
     private final double[] row;
+    private final double[] work; // a leaf's columns, read from a context tree
+    private ContextTree keeper; // the tree that keeps the sums, when it does
     private int tree = -1, slot;
     private float[] point;
     private double survive, cutOff, parentPhi;
+    // the scale of the affinity; the ranges with the query at the passage, stop
+    // and root levels
+    private double scale;
+    private double passageRange, stopRange, rootRange;
+    // the extra readings of this tree
+    private final Extras extras;
+    private final double[] aloftWithout, aloftWith, faceTerm, faceGap;
+    private boolean aloftInfinite;
+    private double massScale;
+    private double[] pathWeight, pathGaps, room;
+    private int pathLevels;
 
     public EscapeVisitor(int dimension, LocalGeometryConfig config) {
         this(dimension, config, null);
     }
 
     public EscapeVisitor(int dimension, LocalGeometryConfig config, ReferenceSums sums) {
+        this(dimension, config, sums, 0);
+    }
+
+    /** @param scale the scale of the affinity; 0 for that of the sums */
+    public EscapeVisitor(int dimension, LocalGeometryConfig config, ReferenceSums sums, double scale) {
+        this(dimension, config, sums, scale, Extras.NONE);
+    }
+
+    /** As above, with the extra readings asked for. */
+    public EscapeVisitor(int dimension, LocalGeometryConfig config, ReferenceSums sums, double scale, Extras extras) {
         super(dimension);
         checkNotNull(config, "config must not be null");
+        checkNotNull(extras, "extras must not be null");
+        checkArgument(scale >= 0, "the scale cannot be negative");
         this.config = config;
+        this.extras = extras;
+        boolean aloft = extras.aloft();
+        this.aloftWithout = aloft ? new double[dimension] : null;
+        this.aloftWith = aloft ? new double[dimension] : null;
+        this.faceTerm = aloft ? new double[2 * dimension] : null;
+        this.faceGap = aloft ? new double[2 * dimension] : null;
+        this.room = extras.paths ? new double[2 * dimension] : null;
+        this.pathWeight = extras.paths ? new double[16] : null;
+        this.pathGaps = extras.paths ? new double[16 * 2 * dimension] : null;
         this.sums = sums;
+        setScale(scale);
         this.folded = new Escape(dimension);
         this.faceExit = new double[len];
         this.cutGap = new double[len];
         this.row = (sums == null) ? null : new double[sums.columns];
+        this.work = (sums == null) ? null : new double[sums.columns];
+    }
+
+    /**
+     * Sets the scale of the affinity for the walks that follow; 0 for that of the
+     * sums. For a reader that owns this visitor, between queries.
+     */
+    public void setScale(double scale) {
+        checkArgument(scale >= 0, "the scale cannot be negative");
+        this.scale = (scale > 0 || sums == null) ? scale : sums.h;
+    }
+
+    /** The scale of the affinity of the walks. */
+    public double getScale() {
+        return scale;
+    }
+
+    /**
+     * The range, with the query, of the box at the passage level of the last tree
+     * read.
+     */
+    public double getPassageRange() {
+        return passageRange;
+    }
+
+    /**
+     * The range, with the query, of the box at the stop level of the last tree
+     * read.
+     */
+    public double getStopRange() {
+        return stopRange;
+    }
+
+    /** The range, with the query, of the root box of the last tree read. */
+    public double getRootRange() {
+        return rootRange;
     }
 
     @Override
     protected boolean levelRecorded(int level) {
         return false; // the whole path: every ancestor's mass and the root box
+    }
+
+    /**
+     * Above the first box that holds the query nothing but the masses, the ranges
+     * and the row are read, and none of them needs a box.
+     */
+    @Override
+    protected boolean recordsAbove() {
+        return true;
+    }
+
+    /** ALOFT's box at a mass needs every box up to it. */
+    @Override
+    protected double fullBoxesToMass() {
+        return (extras.aloftMass > 0 && !extras.aloftAtPassage) ? extras.aloftMass : 0.0;
     }
 
     @Override
@@ -87,17 +206,10 @@ public class EscapeVisitor extends SeparationVisitor<Escape> {
     @Override
     protected void onTree(ITree<?, ?> walked, float[] rawPoint) {
         if (sums != null) {
-            tree = sums.indexOf(walked);
+            keeper = sums.keeper(walked);
+            tree = (keeper != null) ? 0 : sums.indexOf(walked);
             point = rawPoint;
         }
-    }
-
-    private double rangeWithQuery(int level) {
-        double r = 0;
-        for (int k = 0; k < len; k++) {
-            r += reach(level, k);
-        }
-        return r;
     }
 
     private int firstWithMass(double target) {
@@ -120,7 +232,7 @@ public class EscapeVisitor extends SeparationVisitor<Escape> {
         boolean rows = sums != null && tree >= 0;
         if (rows) {
             Arrays.fill(row, 0.0);
-            slot = 0;
+            slot = (keeper != null) ? keeper.rootNode() : 0;
             survive = 1.0;
             cutOff = 0.0;
             parentPhi = 0.0;
@@ -129,34 +241,46 @@ public class EscapeVisitor extends SeparationVisitor<Escape> {
         double s = 1, range = 0, colluder = 0;
         codisplacement = 0;
         rootCodisplacement = 0;
+        pathLevels = 0;
         for (int k = top; k >= 0; k--) {
             if (k < top) { // the subtree of this vertex, with the query, against its sibling
                 colluder = Math.max(colluder, (mass(k + 1) - mass(k)) / (mass(k) + 1));
             }
             double separate = s * cutProbability(k);
-            double withQuery = rangeWithQuery(k), gapSum = 0;
+            double withQuery = withQuery(k), gapSum = gapSum(k);
             range += separate * withQuery;
             double ratio = Math.max(mass(k), colluder);
             codisplacement += separate * ratio;
             rootCodisplacement += separate * Math.sqrt(ratio);
-            for (int f = 0; f < len; f++) {
-                gapSum += gap(k, f);
-            }
             if (separate > 0 && gapSum > 0) {
+                if (extras.paths) {
+                    keepPathLevel(k, separate);
+                }
+                // the shares over their own sum in double, so that they add to one;
+                // the transcript's sum is the kernel's, in float
+                double shares = 0;
                 for (int f = 0; f < len; f++) {
+                    shares += faceWeight(f) * gap(k, f);
+                }
+                for (int f = 0; f < len && shares > 0; f++) {
                     double g = gap(k, f);
-                    if (g > 0) { // the face in proportion to its gap; out before back
-                        faceExit[f] += separate * (g / gapSum) * g / (g + reach(top, f));
+                    if (g > 0) { // the face in proportion to its (weighted) gap; out before back
+                        faceExit[f] += separate * (faceWeight(f) * g / shares) * g / (g + reach(top, f));
                     }
                 }
             }
             if (rows && slot >= 0) {
-                referenceLevel(gapSum, withQuery);
+                if (keeper != null) {
+                    energyLevel(k, gapSum, withQuery);
+                } else {
+                    referenceLevel(gapSum, withQuery);
+                }
             }
             s -= separate;
         }
-        double root = rangeWithQuery(top);
+        double root = withQuery(top);
         rangeEscape = (root > 0) ? range / root : 0.0;
+        rootRange = root;
 
         // the cut and passage boxes, by the configuration's rules
         int stop = top;
@@ -177,7 +301,58 @@ public class EscapeVisitor extends SeparationVisitor<Escape> {
             cutGap[f] = gap(cutAt, f);
         }
         logPassageMass = Math.log(mass(passageAt));
+        passageRange = withQuery(passageAt);
+        stopRange = withQuery(stop);
+        if (extras.paths) {
+            for (int f = 0; f < len; f++) {
+                room[f] = reach(top, f);
+            }
+        }
+        if (extras.aloft()) {
+            int at = extras.aloftAtPassage ? passageAt : firstWithMass(extras.aloftMass);
+            readAloft((at < 0) ? top : at);
+        }
+        if (extras.scaleMass > 0) {
+            int at = firstWithMass(extras.scaleMass);
+            massScale = withQuery((at < 0) ? top : at);
+        }
         return true;
+    }
+
+    // a separating level of the diffusion: its weight and its face gaps
+    private void keepPathLevel(int level, double separate) {
+        if (pathLevels == pathWeight.length) {
+            pathWeight = Arrays.copyOf(pathWeight, 2 * pathLevels);
+            pathGaps = Arrays.copyOf(pathGaps, 2 * pathLevels * len);
+        }
+        pathWeight[pathLevels] = separate;
+        for (int f = 0; f < len; f++) {
+            pathGaps[pathLevels * len + f] = gap(level, f);
+        }
+        pathLevels++;
+    }
+
+    // ALOFT's box at this level: per axis the widths without and with the query,
+    // per face the log ratio on the face the query lies beyond, and its gap
+    private void readAloft(int at) {
+        Arrays.fill(faceTerm, 0.0);
+        aloftInfinite = false;
+        for (int j = 0; j < dim; j++) {
+            double above = gap(at, j), below = gap(at, dim + j);
+            double with = reach(at, j) + reach(at, dim + j);
+            double without = with - above - below;
+            aloftWithout[j] = without;
+            aloftWith[j] = with;
+            faceGap[j] = above;
+            faceGap[dim + j] = below;
+            if (above > 0 || below > 0) {
+                if (without > 0) {
+                    faceTerm[(above > 0) ? j : dim + j] = Math.log(with / without);
+                } else {
+                    aloftInfinite = true;
+                }
+            }
+        }
     }
 
     /** One level of the path, root first, against the reference sums. */
@@ -189,7 +364,7 @@ public class EscapeVisitor extends SeparationVisitor<Escape> {
         }
         double p = (!sums.insertion || queryIsStored() || !(range > 0)) ? 0.0 : gapSum / range;
         if (p > 0) {
-            cutOff += survive * p * Math.max(Math.exp(-range / sums.h), parentPhi);
+            cutOff += survive * p * Math.max(Math.exp(-range / scale), parentPhi);
         }
         int l = sums.left[tree][slot];
         if (l < 0) { // not cut off, the query sits with the leaf's points
@@ -198,7 +373,7 @@ public class EscapeVisitor extends SeparationVisitor<Escape> {
             return;
         }
         int r = sums.right[tree][slot];
-        boolean toLeft = sums.side.left(tree, slot, point);
+        boolean toLeft = sums.goesLeft(tree, slot, point);
         int other = toLeft ? r : l;
         double here = sums.phi[tree][slot];
         if (node[other] >= 0) {
@@ -207,6 +382,36 @@ public class EscapeVisitor extends SeparationVisitor<Escape> {
         survive *= 1.0 - p;
         parentPhi = here;
         slot = toLeft ? l : r;
+    }
+
+    /**
+     * As {@link #referenceLevel}, at the nodes of a context tree: slot is the node
+     * on the query's path at this level, and the affinity of a node is that of its
+     * whole box on the walk.
+     */
+    private void energyLevel(int level, double gapSum, double range) {
+        if (!keeper.hasReferences(slot)) {
+            slot = -1;
+            return;
+        }
+        double p = (!sums.insertion || queryIsStored() || !(range > 0)) ? 0.0 : gapSum / range;
+        if (p > 0) {
+            cutOff += survive * p * Math.max(Math.exp(-range / scale), parentPhi);
+        }
+        if (keeper.isLeafNode(slot)) { // not cut off, the query sits with the leaf's points
+            keeper.addSums(slot, cutOff + survive * (1.0 - p), row, work);
+            slot = -1;
+            return;
+        }
+        boolean toLeft = keeper.goesLeft(slot, point);
+        int other = toLeft ? keeper.rightChild(slot) : keeper.leftChild(slot);
+        double here = Math.exp(-nodeRange(level) / scale);
+        if (keeper.hasReferences(other)) {
+            keeper.addSums(other, cutOff + survive * (1.0 - p) * here, row, work);
+        }
+        survive *= 1.0 - p;
+        parentPhi = here;
+        slot = toLeft ? keeper.leftChild(slot) : keeper.rightChild(slot);
     }
 
     private void addSums(double f, int node) {
@@ -220,6 +425,15 @@ public class EscapeVisitor extends SeparationVisitor<Escape> {
     private void addTo(Escape target) {
         if (read()) {
             target.addTree(codisplacement, rootCodisplacement, rangeEscape, logPassageMass, faceExit, cutGap);
+            if (extras.aloft()) {
+                target.addAloft(aloftWithout, aloftWith, faceTerm, faceGap, aloftInfinite);
+            }
+            if (extras.scaleMass > 0) {
+                target.addMassScale(massScale);
+            }
+            if (extras.paths) {
+                target.addPath(pathWeight, pathGaps, pathLevels, room);
+            }
             if (sums != null && tree >= 0) {
                 target.addRow(row, sums.columns);
             }
@@ -270,7 +484,20 @@ public class EscapeVisitor extends SeparationVisitor<Escape> {
 
     /** As above; with sums, each reading also carries the row against them. */
     public static IVisitorFactory<Escape> factory(LocalGeometryConfig config, ReferenceSums sums) {
+        return factory(config, sums, 0);
+    }
+
+    /** As above, with the scale of the affinity; 0 for that of the sums. */
+    public static IVisitorFactory<Escape> factory(LocalGeometryConfig config, ReferenceSums sums, double scale) {
+        return factory(config, sums, scale, Extras.NONE);
+    }
+
+    /** As above, with the extra readings asked for. */
+    public static IVisitorFactory<Escape> factory(LocalGeometryConfig config, ReferenceSums sums, double scale,
+            Extras extras) {
         checkNotNull(config, "config must not be null");
+        checkNotNull(extras, "extras must not be null");
+        checkArgument(scale >= 0, "the scale cannot be negative");
         return new IVisitorFactory<Escape>() {
             @Override
             public boolean isReusable() {
@@ -289,12 +516,13 @@ public class EscapeVisitor extends SeparationVisitor<Escape> {
 
             @Override
             public IRFVisitor<Escape> newReusableVisitor(float[] point) {
-                return new EscapeVisitor(point.length, config, sums);
+                return new EscapeVisitor(point.length, config, sums, scale, extras);
             }
 
             @Override
             public Visitor<Escape> newVisitor(ITree<?, ?> tree, float[] point) {
-                EscapeVisitor visitor = new EscapeVisitor(tree.projectToTree(point).length, config, sums);
+                EscapeVisitor visitor = new EscapeVisitor(tree.projectToTree(point).length, config, sums, scale,
+                        extras);
                 visitor.prepare(tree, point);
                 return visitor;
             }

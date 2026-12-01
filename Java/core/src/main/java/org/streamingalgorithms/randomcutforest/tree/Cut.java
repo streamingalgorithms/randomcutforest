@@ -24,6 +24,9 @@ public class Cut {
 
     private int dimension;
     private double value;
+    // the probability with which the dimension was chosen, given the box the cut
+    // was drawn in; NaN when unknown
+    private double dimensionProbability = Double.NaN;
 
     /**
      * Create a new Cut with the given dimension and value.
@@ -36,8 +39,17 @@ public class Cut {
     }
 
     public void set(int dimension, double value) {
+        set(dimension, value, Double.NaN);
+    }
+
+    /**
+     * As {@link #set(int, double)}, with the probability with which the dimension
+     * was chosen, given the box the cut was drawn in (NaN when unknown).
+     */
+    public void set(int dimension, double value, double dimensionProbability) {
         this.dimension = dimension;
         this.value = value;
+        this.dimensionProbability = dimensionProbability;
     }
 
     /**
@@ -76,6 +88,18 @@ public class Cut {
      */
     public double getValue() {
         return value;
+    }
+
+    /**
+     * Return the probability with which the dimension of this cut was chosen, given
+     * the box the cut was drawn in: the box's range in that dimension over its
+     * summed range (or the separation oracle's weight over the summed weights), for
+     * a cut drawn by {@link RandomCutTree}; NaN when unknown.
+     *
+     * @return the probability of the cut's dimension, or NaN.
+     */
+    public double getDimensionProbability() {
+        return dimensionProbability;
     }
 
     @Override
