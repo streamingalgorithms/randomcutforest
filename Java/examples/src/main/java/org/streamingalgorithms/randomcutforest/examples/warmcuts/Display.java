@@ -29,9 +29,7 @@ import java.awt.GridLayout;
 import java.awt.RenderingHints;
 import java.util.ArrayList;
 import java.util.Arrays;
-import java.util.HashMap;
 import java.util.List;
-import java.util.Map;
 import java.util.Random;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
@@ -191,6 +189,21 @@ final class Display {
          * clusters to blades one to one by largest overlap first.
          */
         static double agreement(int[] label, int k, int[] truth, int blades) {
+            int[] blade = match(label, k, truth, blades);
+            long matched = 0;
+            for (int i = 0; i < label.length; i++) {
+                if (label[i] >= 0 && label[i] < k && blade[label[i]] == truth[i]) {
+                    matched++;
+                }
+            }
+            return (double) matched / Math.max(1, label.length);
+        }
+
+        /**
+         * Each cluster's blade, matched one to one by largest overlap first; -1 if
+         * unmatched.
+         */
+        static int[] match(int[] label, int k, int[] truth, int blades) {
             long[][] overlap = new long[Math.max(k, 1)][blades];
             for (int i = 0; i < label.length; i++) {
                 if (label[i] >= 0 && label[i] < k) {
@@ -199,7 +212,8 @@ final class Display {
             }
             boolean[] usedCluster = new boolean[Math.max(k, 1)];
             boolean[] usedBlade = new boolean[blades];
-            long matched = 0;
+            int[] blade = new int[Math.max(k, 1)];
+            java.util.Arrays.fill(blade, -1);
             for (int step = 0; step < Math.min(k, blades); step++) {
                 long best = -1;
                 int bc = -1, bb = -1;
@@ -214,73 +228,9 @@ final class Display {
                 }
                 usedCluster[bc] = true;
                 usedBlade[bb] = true;
-                matched += best;
+                blade[bc] = bb;
             }
-            return (double) matched / Math.max(1, label.length);
-        }
-    }
-
-    /**
-     * Nearest-point lookup on a square grid over the first two coordinates, the
-     * distance taken over all of them.
-     */
-    static final class Grid {
-        private final float[][] p;
-        private final double cell;
-        private final Map<Long, List<Integer>> bucket = new HashMap<>();
-
-        Grid(float[][] points, double cell) {
-            this.p = points;
-            this.cell = Math.max(cell, 1e-9);
-            for (int i = 0; i < points.length; i++) {
-                bucket.computeIfAbsent(key(ix(points[i][0]), ix(points[i][1])), x -> new ArrayList<>()).add(i);
-            }
-        }
-
-        private long ix(double x) {
-            return (long) Math.floor(x / cell);
-        }
-
-        private static long key(long a, long b) {
-            return (a << 32) ^ (b & 0xffffffffL);
-        }
-
-        /** Index of the nearest point, or -1 if there are none. */
-        int nearest(float[] q) {
-            if (p.length == 0) {
-                return -1;
-            }
-            long cx = ix(q[0]), cy = ix(q[1]);
-            int best = -1;
-            double bestD = Double.MAX_VALUE;
-            for (int ring = 0; ring < 100000; ring++) {
-                if (best >= 0 && (ring - 1) * cell > Math.sqrt(bestD)) {
-                    break;
-                }
-                for (long a = cx - ring; a <= cx + ring; a++) {
-                    for (long b = cy - ring; b <= cy + ring; b++) {
-                        if (Math.max(Math.abs(a - cx), Math.abs(b - cy)) != ring) {
-                            continue;
-                        }
-                        List<Integer> in = bucket.get(key(a, b));
-                        if (in == null) {
-                            continue;
-                        }
-                        for (int i : in) {
-                            double d = 0;
-                            for (int j = 0; j < q.length; j++) {
-                                double t = q[j] - p[i][j];
-                                d += t * t;
-                            }
-                            if (d < bestD) {
-                                bestD = d;
-                                best = i;
-                            }
-                        }
-                    }
-                }
-            }
-            return best;
+            return blade;
         }
     }
 
@@ -340,18 +290,15 @@ final class Display {
     static final class SpectrumCard implements Board.Card {
         private final double[] mu;
         private final int elbow;
-        private final double jump, frustration;
+        private final double jump;
         private final IntUnaryOperator bottom; // pixels left free at the bottom of a board h high
-        private final boolean perPoint;
         private final BooleanSupplier shown;
 
-        SpectrumCard(Cuts cuts, IntUnaryOperator bottom, boolean perPoint, BooleanSupplier shown) {
+        SpectrumCard(Cuts cuts, IntUnaryOperator bottom, BooleanSupplier shown) {
             this.mu = cuts.mu.clone();
             this.elbow = cuts.elbow;
             this.jump = cuts.jump;
-            this.frustration = cuts.frustration;
             this.bottom = bottom;
-            this.perPoint = perPoint;
             this.shown = shown;
         }
 
@@ -369,9 +316,6 @@ final class Display {
                 g2.setColor(INK);
                 String head = (elbow >= 2) ? String.format("%d clusters, gap x%.1f", elbow, jump)
                         : "no gap: one cluster";
-                if (perPoint) {
-                    head += String.format(", \u03c3 %.3f", frustration);
-                }
                 g2.drawString(head, x + 8, y + 4 + fm.getAscent());
                 int x0 = x + 12, x1 = x + w - 10;
                 int y0 = y + 10 + fm.getHeight(), y1 = y + h - 8;
@@ -411,7 +355,6 @@ final class Display {
         final AtomicBoolean matrix = new AtomicBoolean(true);
         final AtomicInteger boxes = new AtomicInteger(0); // index into BOXES, or -1 for none
         final AtomicInteger affinity = new AtomicInteger(Math.max(0, AFFINITY)); // index into AFFINITIES
-        final AtomicBoolean labels = new AtomicBoolean(LABELS_SHOWN); // harmonic colours instead of the cut
         final AtomicBoolean slow = new AtomicBoolean(SLOW_REFERENCES); // the reference set kept across frames
         final AtomicBoolean collusive = new AtomicBoolean(COLLUSIVE_SHOWN); // the collusive cut on the left
     }

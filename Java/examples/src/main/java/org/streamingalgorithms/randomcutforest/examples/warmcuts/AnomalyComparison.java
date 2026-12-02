@@ -24,7 +24,6 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.PriorityQueue;
 import java.util.Set;
 import java.util.function.BooleanSupplier;
 import java.util.function.DoublePredicate;
@@ -192,12 +191,28 @@ final class AnomalyComparison {
     static final int TF_0 = 6, TF_2 = 7, LOF = 8, LOFT = 9, ALOFT = 10, COF = 11, SOD = 12, NYSTROM_RESIDUAL = 13,
             KRIGING = 14;
     /**
-     * The readings in the rank-correlation matrix: all but TF_0 and TF_2, which
-     * simulate other cut laws on the maintained trees and are reported by their
-     * means and AUCs only.
+     * -Danomalies.classical=true adds the classical baselines LOF, LOFT, COF and
+     * SOD. Off by default: they need exact k-nearest-neighbour tables of every
+     * stored point and of every tree's sample, rebuilt each frame by brute force,
+     * which costs more than every forest reading together. The forest's own
+     * readings, ALOFT included, do not use them.
+     */
+    static final boolean CLASSICAL = Boolean.parseBoolean(System.getProperty("anomalies.classical", "false"));
+
+    /**
+     * The readings in the rank-correlation matrix: the forest's own first, then the
+     * classical LOF, LOFT, COF and SOD as the last rows and columns, which show a
+     * dash unless -Danomalies.classical=true. TF_0 and TF_2, which simulate other
+     * cut laws on the maintained trees, are reported by their means and AUCs only.
      */
     static final int[] MATRIX = { DEPTH, CODISPLACEMENT, SMOOTHED_CODISPLACEMENT, DISPLACEMENT, RANGE_ESCAPE, DIFFUSION,
-            LOF, LOFT, ALOFT, COF, SOD, NYSTROM_RESIDUAL, KRIGING };
+            ALOFT, NYSTROM_RESIDUAL, KRIGING, LOF, LOFT, COF, SOD };
+
+    /** Whether reading c is computed and reported. */
+    static boolean shown(int c) {
+        return CLASSICAL || (c != LOF && c != LOFT && c != COF && c != SOD);
+    }
+
     private int lofK; // as last read, for the printout
 
     final List<double[]> flagged = new ArrayList<>(), others = new ArrayList<>();
@@ -265,8 +280,28 @@ final class AnomalyComparison {
         List<Escape> batch = forest.traverseForest(points, EscapeVisitor.factory(LocalGeometryConfig.DEFAULT, null, 0,
                 new EscapeVisitor.Extras(aloftMass, PASSAGE_BOX, 0, true)), Escape::merge, e -> e);
         lofK = lofK(forest);
-        Reference reference = Reference.pooled(store, lofK);
-        List<Reference> perTree = Reference.perTree(forest, store, lofK);
+        // the classical references are pure functions of the stored points: build
+        // the pooled one beside the per-tree ones, and score every point read in
+        // parallel, each score computed as in the serial loop
+        int reads = (frame.length + stride - 1) / stride;
+        double[][] classical = new double[reads][];
+        if (!CLASSICAL) {
+            Arrays.fill(classical, new double[] { Double.NaN, Double.NaN, Double.NaN, Double.NaN });
+        } else {
+            java.util.concurrent.CompletableFuture<Reference> pooledFuture = java.util.concurrent.CompletableFuture
+                    .supplyAsync(() -> Reference.pooled(store, lofK));
+            List<Reference> perTree = Reference.perTree(forest, store, lofK);
+            Reference reference = pooledFuture.join();
+            java.util.stream.IntStream.range(0, reads).parallel().forEach(r -> {
+                float[] q = frame[r * stride];
+                double lofSum = 0;
+                for (Reference tree : perTree) {
+                    lofSum += tree.lof(q);
+                }
+                classical[r] = new double[] { reference.lof(q), lofSum / perTree.size(), reference.cof(q),
+                        reference.sod(q) };
+            });
+        }
         for (int i = 0; i < frame.length; i += stride) {
             float[] q = frame[i];
             double[] row = new double[NAMES.length];
@@ -283,14 +318,11 @@ final class AnomalyComparison {
             row[ALOFT] = aloft(escape, q.length);
             row[TF_0] = transductive(forest, q, 0);
             row[TF_2] = transductive(forest, q, 2);
-            row[LOF] = reference.lof(q);
-            double lofSum = 0;
-            for (Reference tree : perTree) {
-                lofSum += tree.lof(q);
-            }
-            row[LOFT] = lofSum / perTree.size();
-            row[COF] = reference.cof(q);
-            row[SOD] = reference.sod(q);
+            double[] c = classical[i / stride];
+            row[LOF] = c[0];
+            row[LOFT] = c[1];
+            row[COF] = c[2];
+            row[SOD] = c[3];
             row[NYSTROM_RESIDUAL] = (outside == null) ? Double.NaN : outside[0][i / stride];
             row[KRIGING] = (outside == null) ? Double.NaN : outside[1][i / stride];
             boolean isFlagged = flag.test(forest.getAnomalyScore(q));
@@ -426,7 +458,7 @@ final class AnomalyComparison {
          * out.
          */
         static List<Reference> perTree(RandomCutForest forest, PointStore store, int k) {
-            List<Reference> out = new ArrayList<>();
+            List<List<double[]>> samples = new ArrayList<>();
             for (IComponentModel<?, ?> component : forest.getComponents()) {
                 CompactSampler sampler = (CompactSampler) ((SamplerPlusTree<?, ?>) component).getSampler();
                 int[] index = sampler.getPointIndexArray();
@@ -441,9 +473,10 @@ final class AnomalyComparison {
                 for (int i : distinct) {
                     pts.add(toDouble(store.getNumericVector(i)));
                 }
-                out.add(new Reference(pts, k));
+                samples.add(pts);
             }
-            return out;
+            // the trees' references are independent; build them in parallel, in order
+            return samples.parallelStream().map(pts -> new Reference(pts, k)).toList();
         }
 
         Reference(List<double[]> pts, int k) {
@@ -597,27 +630,85 @@ final class AnomalyComparison {
             return near.length / sum;
         }
 
+        /**
+         * The k nearest points of x, nearest first, skipping index self. A bounded
+         * max-heap on primitive arrays, with the sift rules of java.util.PriorityQueue,
+         * so that ties resolve exactly as a PriorityQueue with the same comparator
+         * would; then a stable sort of the k survivors by distance.
+         */
         private int[] nearest(double[] x, int self) {
-            PriorityQueue<double[]> heap = new PriorityQueue<>((u, v) -> Double.compare(v[0], u[0]));
+            double[] hd = new double[k];
+            int[] hi = new int[k];
+            int size = 0;
             for (int i = 0; i < p.length; i++) {
                 if (i == self) {
                     continue;
                 }
-                double dist = distance(x, p[i]);
-                if (heap.size() < k) {
-                    heap.add(new double[] { dist, i });
-                } else if (dist < heap.peek()[0]) {
-                    heap.poll();
-                    heap.add(new double[] { dist, i });
+                double dist = squaredDistance(x, p[i]); // ranks as the distance does
+                if (size < k) {
+                    // siftUp: stop when the parent is at least as far
+                    int c = size++;
+                    while (c > 0) {
+                        int parent = (c - 1) >>> 1;
+                        if (hd[parent] >= dist) {
+                            break;
+                        }
+                        hd[c] = hd[parent];
+                        hi[c] = hi[parent];
+                        c = parent;
+                    }
+                    hd[c] = dist;
+                    hi[c] = i;
+                } else if (dist < hd[0]) {
+                    // poll: move the last element to the root and sift it down
+                    double ld = hd[size - 1];
+                    int li = hi[size - 1];
+                    int n = size - 1;
+                    int c = 0, half = n >>> 1;
+                    while (c < half) {
+                        int child = 2 * c + 1, right = child + 1;
+                        if (right < n && hd[right] > hd[child]) {
+                            child = right;
+                        }
+                        if (hd[child] <= ld) {
+                            break;
+                        }
+                        hd[c] = hd[child];
+                        hi[c] = hi[child];
+                        c = child;
+                    }
+                    if (n > 0) {
+                        hd[c] = ld;
+                        hi[c] = li;
+                    }
+                    // add: append at the end and sift up
+                    c = n;
+                    while (c > 0) {
+                        int parent = (c - 1) >>> 1;
+                        if (hd[parent] >= dist) {
+                            break;
+                        }
+                        hd[c] = hd[parent];
+                        hi[c] = hi[parent];
+                        c = parent;
+                    }
+                    hd[c] = dist;
+                    hi[c] = i;
                 }
             }
-            double[][] h = heap.toArray(new double[0][]);
-            Arrays.sort(h, (u, v) -> Double.compare(u[0], v[0]));
-            int[] out = new int[h.length];
-            for (int i = 0; i < h.length; i++) {
-                out[i] = (int) h[i][1];
+            // stable insertion sort by distance, as Arrays.sort on objects is stable
+            for (int a = 1; a < size; a++) {
+                double d = hd[a];
+                int idx = hi[a], b = a - 1;
+                while (b >= 0 && hd[b] > d) {
+                    hd[b + 1] = hd[b];
+                    hi[b + 1] = hi[b];
+                    b--;
+                }
+                hd[b + 1] = d;
+                hi[b + 1] = idx;
             }
-            return out;
+            return (size == k) ? hi : Arrays.copyOf(hi, size);
         }
 
         private static double[] toDouble(float[] q) {
@@ -626,6 +717,15 @@ final class AnomalyComparison {
                 x[j] = q[j];
             }
             return x;
+        }
+
+        private static double squaredDistance(double[] a, double[] b) {
+            double s = 0;
+            for (int j = 0; j < a.length; j++) {
+                double t = a[j] - b[j];
+                s += t * t;
+            }
+            return s;
         }
 
         private static double distance(double[] a, double[] b) {
@@ -988,11 +1088,18 @@ final class AnomalyComparison {
         double[][] rank = rankAll();
         double[] auc = auc(rank);
         System.out.printf("%d readings, points read before their frame: flagged (%d) / others (%d) / AUC%n",
-                NAMES.length, flagged.size(), others.size());
-        System.out.printf("  (LOF, LOFT, COF and SOD with k = %d; ALOFT on the %s)%n", lofK, PASSAGE_BOX ? "passage box"
+                (int) java.util.stream.IntStream.range(0, NAMES.length).filter(AnomalyComparison::shown).count(),
+                flagged.size(), others.size());
+        String box = PASSAGE_BOX ? "passage box"
                 : (boxMassLow == boxMassHigh) ? String.format("box of %.0f points", boxMassLow)
-                        : String.format("box of the dial's mass, %.0f to %.0f points", boxMassLow, boxMassHigh));
+                        : String.format("box of the dial's mass, %.0f to %.0f points", boxMassLow, boxMassHigh);
+        System.out.printf(CLASSICAL ? "  (LOF, LOFT, COF and SOD with k = %d; ALOFT on the %s)%n"
+                : "  (ALOFT on the %2$s; -Danomalies.classical=true adds LOF, LOFT, COF and SOD)%n", lofK, box);
         for (int c = 0; c < NAMES.length; c++) {
+            if (!shown(c)) {
+                System.out.printf("  %-24s %10s / %10s / %s%n", NAMES[c], "-", "-", "-");
+                continue;
+            }
             long infinite = countInfinite(flagged, c) + countInfinite(others, c);
             System.out.printf("  %-24s %10.4f / %10.4f / %.3f%s%n", NAMES[c], mean(flagged, c), mean(others, c), auc[c],
                     (infinite > 0) ? String.format("   (%d infinite, left out of the means)", infinite) : "");
@@ -1012,21 +1119,51 @@ final class AnomalyComparison {
         for (int a : MATRIX) {
             System.out.printf("  %-6s", TAGS[a]);
             for (int b : MATRIX) {
-                System.out.printf("%7.2f", rho[a][b]);
+                System.out.print((shown(a) && shown(b)) ? String.format("%7.2f", rho[a][b]) : "      -");
             }
             System.out.println();
         }
         printFaces();
     }
 
-    /** The rank correlations and AUCs so far, as a card of the bottom row. */
+    /**
+     * The on-screen card is refreshed every CARD_EVERY frames, from at most
+     * CARD_POINTS points.
+     */
+    static final int CARD_EVERY = 10, CARD_POINTS = 20000;
+    private Board.Card cardShown;
+    private int cardAge;
+
+    /**
+     * The rank correlations and AUCs so far, as a card of the bottom row: only
+     * while shown, recomputed every CARD_EVERY calls on an even subsample of at
+     * most CARD_POINTS of the points read, flagged and others alike, so that its
+     * cost does not grow with the run. The end-of-run table uses every point.
+     */
     Board.Card card(BooleanSupplier shown) {
-        if (!ready()) {
+        if (!ready() || !shown.getAsBoolean()) {
+            cardShown = null;
             return (g, w, h) -> {
             };
         }
-        double[][] rank = rankAll();
-        return new MatrixCard(spearman(rank), auc(rank), flagged.size(), others.size(), shown);
+        if (cardShown == null || ++cardAge >= CARD_EVERY) {
+            cardAge = 0;
+            int stride = Math.max(1, (flagged.size() + others.size() + CARD_POINTS - 1) / CARD_POINTS);
+            AnomalyComparison sample = new AnomalyComparison();
+            for (int i = 0; i < flagged.size(); i += stride) {
+                sample.flagged.add(flagged.get(i));
+            }
+            for (int i = 0; i < others.size(); i += stride) {
+                sample.others.add(others.get(i));
+            }
+            if (!sample.ready()) {
+                return (g, w, h) -> {
+                };
+            }
+            double[][] rank = sample.rankAll();
+            cardShown = new MatrixCard(spearman(rank), sample.auc(rank), flagged.size(), others.size(), shown);
+        }
+        return cardShown;
     }
 
     /**
@@ -1149,6 +1286,12 @@ final class AnomalyComparison {
                     g2.drawString(TAGS[MATRIX[a]], pad, (int) Math.round(ry + cellH - 3));
                     for (int b = 0; b < k; b++) {
                         int cx = (int) Math.round(pad + labelW + b * cellW);
+                        if (!shown(MATRIX[a]) || !shown(MATRIX[b])) {
+                            g2.setColor(new Color(0, 0, 0, 90));
+                            g2.drawString("-", (int) Math.round(cx + cellW / 2 - fm.stringWidth("-") / 2.0),
+                                    (int) Math.round(ry + cellH - 3));
+                            continue;
+                        }
                         double v = rho[MATRIX[a]][MATRIX[b]];
                         int alpha = (int) Math.round(200 * Math.max(0, Math.min(1, (Math.abs(v) - 0.3) / 0.7)));
                         Color hue = (v >= 0) ? new Color(40, 90, 200, alpha) : new Color(200, 70, 40, alpha);
@@ -1166,7 +1309,7 @@ final class AnomalyComparison {
                 g2.setColor(INK);
                 g2.drawString("AUC", pad, (int) Math.round(ry + cellH - 3));
                 for (int b = 0; b < k; b++) {
-                    String t = String.format("%.3f", auc[MATRIX[b]]);
+                    String t = shown(MATRIX[b]) ? String.format("%.3f", auc[MATRIX[b]]) : "-";
                     int cx = (int) Math.round(pad + labelW + (b + 0.5) * cellW);
                     g2.drawString(t, cx - fm.stringWidth(t) / 2, (int) Math.round(ry + cellH - 3));
                 }

@@ -39,6 +39,26 @@ public class InitialSegmentPreprocessor extends Preprocessor {
     }
 
     /**
+     * The latest input shingle, including buffered inputs before the initial
+     * segment is imputed and processed.
+     */
+    @Override
+    public double[] getShingledInput() {
+        double[] shingle = super.getShingledInput();
+        if (initialValues != null && valuesSeen > 0) {
+            int count = Math.min(valuesSeen, shingle.length / inputLength);
+            int bufferedLength = count * inputLength;
+            shiftLeft(shingle, bufferedLength);
+            int offset = shingle.length - bufferedLength;
+            for (int i = valuesSeen - count; i < valuesSeen; i++) {
+                System.arraycopy(initialValues[i], 0, shingle, offset, inputLength);
+                offset += inputLength;
+            }
+        }
+        return shingle;
+    }
+
+    /**
      * stores initial data for normalization. It is possible to perform the
      * imputation inline while storing (for some options) but it seems cleaner to
      * perform en masse imputation (and more complicated algorithms can be used)
@@ -91,8 +111,8 @@ public class InitialSegmentPreprocessor extends Preprocessor {
                 }
             }
         } else { // no simple alternative other than linear interpolation
-                 // at least for the initial segment -- because the trees are
-                 // not ready
+            // at least for the initial segment -- because the trees are
+            // not ready
             boolean[] startingValuesSet = new boolean[inputLength];
             for (int j = 0; j < inputLength; j++) {
                 // what is the first is missing?

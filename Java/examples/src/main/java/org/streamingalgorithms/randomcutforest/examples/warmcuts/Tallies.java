@@ -32,7 +32,7 @@ final class Tallies {
 
     /** Per-frame comparison of the two clusterings. */
     static final class Score {
-        int frames, cutExact, cureExact, both, cutLower;
+        int frames, cutExact, cureExact, both, cutLower, cutEqual;
         double cutK, cureK, cutNcut, cureNcut, cutAgree, cureAgree, cutAgreeAll, cureAgreeAll;
 
         void add(int kCut, double nCut, double aCut, int kCure, double nCure, double aCure) {
@@ -53,7 +53,9 @@ final class Tallies {
                 cureNcut += nCure;
                 cutAgree += aCut;
                 cureAgree += aCure;
-                if (nCut < nCure) {
+                if (Math.abs(nCut - nCure) <= 1e-9 * Math.max(nCut, nCure)) {
+                    cutEqual++;
+                } else if (nCut < nCure) {
                     cutLower++;
                 }
             }
@@ -74,6 +76,9 @@ final class Tallies {
                         "on the %d frames where both returned %d: forest Ncut cut %.4f, CURE %.4f (cut lower on %.1f%%); agreement cut %.4f, CURE %.4f%n",
                         both, BLADES, cutNcut / both, cureNcut / both, 100.0 * cutLower / both, cutAgree / both,
                         cureAgree / both);
+                System.out.printf(
+                        "  the cut's Ncut against CURE's on those frames: lower on %d, equal on %d, higher on %d%n",
+                        cutLower, cutEqual, both - cutLower - cutEqual);
             }
         }
     }
@@ -84,7 +89,7 @@ final class Tallies {
      */
     static final class ReferenceTally {
         private final String name;
-        private int frames, atTruth;
+        private int frames, atTruth, moved;
         private double ncut, sweeps, agreement, millis;
 
         ReferenceTally(String name) {
@@ -96,6 +101,7 @@ final class Tallies {
             this.atTruth += atTruth ? 1 : 0;
             this.ncut += ncut;
             this.sweeps += sweeps;
+            this.moved += (sweeps > 0) ? 1 : 0;
             this.agreement += agreement;
             this.millis += nanos / 1e6;
         }
@@ -107,6 +113,7 @@ final class Tallies {
                                 + "%.2f sweeps, %.1f ms to route and cut%n",
                         name, frames, 100.0 * atTruth / frames, BLADES, agreement / frames, ncut / frames,
                         sweeps / frames, millis / frames);
+                System.out.printf("  the descent moved references on %d of the %d frames%n", moved, frames);
             }
         }
 
@@ -222,6 +229,71 @@ final class Tallies {
                 sum += Math.max(0, gc.getCollectionTime());
             }
             return sum;
+        }
+    }
+
+    /**
+     * Where the points assigned to the wrong blade lie: their distance from the
+     * star's centre in the first two coordinates, against that of all points.
+     */
+    static final class Disagreements {
+        static final double[] RADII = { 2, 3 };
+        private final String title;
+        private final String[] names;
+        private final long[][] wrongWithin;
+        private final long[] wrong;
+        private final long[] allWithin = new long[RADII.length];
+        private long all;
+
+        Disagreements(String title, String... names) {
+            this.title = title;
+            this.names = names;
+            wrongWithin = new long[names.length][RADII.length];
+            wrong = new long[names.length];
+        }
+
+        /**
+         * The frame's points, then each method's labels and cluster count, in the order
+         * of the names.
+         */
+        void add(float[][] frame, int[] truth, Object... labelsAndCounts) {
+            for (float[] p : frame) {
+                double r = Math.hypot(p[0], p[1]);
+                all++;
+                for (int j = 0; j < RADII.length; j++) {
+                    allWithin[j] += (r < RADII[j]) ? 1 : 0;
+                }
+            }
+            for (int m = 0; m < names.length; m++) {
+                int[] label = (int[]) labelsAndCounts[2 * m];
+                int k = (Integer) labelsAndCounts[2 * m + 1];
+                int[] blade = Display.Blades.match(label, k, truth, BLADES);
+                for (int i = 0; i < frame.length; i++) {
+                    boolean right = label[i] >= 0 && label[i] < k && blade[label[i]] == truth[i];
+                    if (!right) {
+                        wrong[m]++;
+                        double r = Math.hypot(frame[i][0], frame[i][1]);
+                        for (int j = 0; j < RADII.length; j++) {
+                            wrongWithin[m][j] += (r < RADII[j]) ? 1 : 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        void print() {
+            if (all == 0) {
+                return;
+            }
+            StringBuilder line = new StringBuilder(String.format(
+                    "points off their blade %s, by distance from the centre (of all points %.1f%% within %.0f, %.1f%% within %.0f):",
+                    title, 100.0 * allWithin[0] / all, RADII[0], 100.0 * allWithin[1] / all, RADII[1]));
+            for (int m = 0; m < names.length; m++) {
+                line.append(String.format(" %s %.4f of points, %.1f%% of them within %.0f and %.1f%% within %.0f;",
+                        names[m], (double) wrong[m] / all, 100.0 * wrongWithin[m][0] / Math.max(1, wrong[m]), RADII[0],
+                        100.0 * wrongWithin[m][1] / Math.max(1, wrong[m]), RADII[1]));
+            }
+            System.out.println(line.substring(0, line.length() - 1));
         }
     }
 }

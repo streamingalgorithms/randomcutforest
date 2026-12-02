@@ -58,6 +58,8 @@ import java.util.stream.Collector;
 import org.streamingalgorithms.randomcutforest.anomalydetection.*;
 import org.streamingalgorithms.randomcutforest.config.Config;
 import org.streamingalgorithms.randomcutforest.config.Precision;
+import org.streamingalgorithms.randomcutforest.cut.NormalizedCut;
+import org.streamingalgorithms.randomcutforest.cut.Partition;
 import org.streamingalgorithms.randomcutforest.executor.AbstractForestTraversalExecutor;
 import org.streamingalgorithms.randomcutforest.executor.AbstractForestUpdateExecutor;
 import org.streamingalgorithms.randomcutforest.executor.IStateCoordinator;
@@ -2261,4 +2263,7 @@ public class RandomCutForest {
         return traverseForest(transformToShingledPoint(point), vf, accumulator, finisher);
     }
 
+    public Partition normalizedCut() {
+        return NormalizedCut.of(this);
+    }
 }

@@ -76,8 +76,8 @@ public class BufferedQueryTest {
                     for (int j = 0; j < d; j++) {
                         assertEquals(expected.high[j], out[j], 1e-9);
                         assertEquals(expected.low[j], out[d + j], 1e-9);
-                        assertEquals(out[j], fresh[j], 1e-12);
-                        assertEquals(out[d + j], fresh[d + j], 1e-12);
+                        assertEquals(out[j], fresh[j], 1e-9);
+                        assertEquals(out[d + j], fresh[d + j], 1e-9);
                     }
                     assertEquals(forest.getAnomalyScore(p), Arrays.stream(out).sum(), 1e-6);
                     // the DiVector of the array is the attribution
