@@ -186,7 +186,9 @@ public class PredictorCorrector {
      * most to the anomaly note that the basic length of the vectors is shingleSize
      * * basDimension; the startIndex corresponds to the shingle entry beyond which
      * the search is performed. if two anomalies are in a shingle it would focus on
-     * later one, the previous one would have been (hopefully) reported earlier.
+     * the later one when its contribution is strictly larger (an exact tie keeps
+     * the earlier block); the previous one would have been (hopefully) reported
+     * earlier.
      *
      * @param diVector      attribution of current shingle
      * @param baseDimension number of attributes/variables in original data
@@ -256,11 +258,20 @@ public class PredictorCorrector {
             }
 
             double cutoff = values[baseDimension - pick];
+            // the largest contributor is always kept (it is at least 0.1 * sum, checked
+            // above); the exemption must name it, not the first index that meets the
+            // cutoff, which can be a minor contributor when sum > 1
+            int top = 0;
+            for (int i = 1; i < baseDimension; i++) {
+                if (diVector.getHighLowSum(i + position) > diVector.getHighLowSum(top + position)) {
+                    top = i;
+                }
+            }
             likelyMissingIndices = new int[pick];
             int count = 0;
             for (int i = 0; i < baseDimension && count < pick; i++) {
-                if (diVector.getHighLowSum(i + position) >= cutoff
-                        && (count == 0 || diVector.getHighLowSum(i + position) > sum * 0.1)) {
+                double contribution = diVector.getHighLowSum(i + position);
+                if (contribution >= cutoff && (i == top || contribution > sum * 0.1)) {
                     likelyMissingIndices[count++] = position + i;
                 }
             }
